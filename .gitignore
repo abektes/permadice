@@ -1,0 +1,7 @@
+# Build trees
+build/
+targets/vst3/build*/
+# JUCE is fetched at configure time (or cloned here locally)
+targets/vst3/JUCE/
+compile_commands.json
+.DS_Store
