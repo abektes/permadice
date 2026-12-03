@@ -17,6 +17,8 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+option(PERMADICE_COPY_PLUGIN_AFTER_BUILD "Install built VST3 into user plugin directory" ON)
+
 juce_add_plugin(Permadice
     PLUGIN_MANUFACTURER_CODE Akbt
     PLUGIN_CODE Pmdc
@@ -27,7 +29,7 @@ juce_add_plugin(Permadice
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT TRUE
     IS_MIDI_EFFECT FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE          # install into default user VST3 dir
+    COPY_PLUGIN_AFTER_BUILD ${PERMADICE_COPY_PLUGIN_AFTER_BUILD}
     VST3_CATEGORIES Fx
 )
 
@@ -55,6 +57,11 @@ target_link_libraries(Permadice PRIVATE
 
 option(PERMADICE_BUILD_UI_TESTS "Build native editor interaction tests and screenshot capture" OFF)
 if(PERMADICE_BUILD_UI_TESTS)
+    if(NOT APPLE)
+        # Non-macOS editor tests pump the JUCE message loop via runDispatchLoopUntil(),
+        # which is compiled into juce_events on the shared Permadice target.
+        target_compile_definitions(Permadice PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+    endif()
     enable_testing()
     add_executable(PermadiceEditorTests Tests/EditorTests.cpp)
     target_include_directories(PermadiceEditorTests PRIVATE
