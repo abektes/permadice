@@ -44,12 +44,13 @@ to load it, or run this once in Terminal and rescan:
 xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Permadice.vst3
 ```
 
-Requirements: macOS 10.15 or later, Apple Silicon or Intel, and a VST3 host such as
-Ableton Live, Cubase, Studio One, Reaper or Bitwig. Logic Pro needs Audio Units, which
-Permadice does not provide yet.
+Requirements: macOS 10.15 or later, Apple Silicon or Intel, and a VST3 or Audio Unit (AU)
+host such as Logic Pro, Ableton Live, Cubase, Studio One, Reaper or Bitwig.
 
-The plugin reports a constant latency of 1280 samples (about 27 ms at 48 kHz), which
-hosts compensate automatically.
+Latency is **0 samples** when Pitch, Formant and Distortion are at 0%. Enabling Pitch or
+Formant adds ~5.3 ms each (256 samples at 44.1/48 kHz, scaled cleanly at 96/192 kHz), and
+enabling anti-aliased Distortion adds 4 samples (~0.08 ms at 48 kHz; 3 samples at 192 kHz),
+all reported to the host for automatic delay compensation.
 
 ## Build from source
 
@@ -72,8 +73,10 @@ cmake --build build --target PermadiceEditorTests
 
 ## Project layout
 
+- `dsp-spec.md`: human-locked DSP topology, headroom, latency, and verification tolerances.
 - `randomize-core/`: the portable DSP engine (plain C++17, no dependencies).
-- `targets/vst3/`: the JUCE 8 VST3 plugin, its editor and tests.
+- `tests/`: standalone Zone-1 headless runner (`dsp_runner.cpp`) and Anti-Goodhart verification suite (`verify_dsp.py`).
+- `targets/vst3/`: the JUCE 8 VST3 & Audio Unit (AU) plugin, its editor and tests.
 
 ## Support
 

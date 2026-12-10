@@ -17,17 +17,23 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+if(APPLE)
+    set(PERMADICE_FORMATS VST3 AU)
+else()
+    set(PERMADICE_FORMATS VST3)
+endif()
+
 juce_add_plugin(Permadice
     PLUGIN_MANUFACTURER_CODE Akbt
     PLUGIN_CODE Pmdc
-    FORMATS VST3
+    FORMATS ${PERMADICE_FORMATS}
     PRODUCT_NAME "Permadice"
     COMPANY_NAME "Ahmet Bektes"
     BUNDLE_ID com.ahmetbektes.permadice
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT TRUE
     IS_MIDI_EFFECT FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE          # install into default user VST3 dir
+    COPY_PLUGIN_AFTER_BUILD TRUE          # install into default user VST3/AU dirs
     VST3_CATEGORIES Fx
 )
 
@@ -54,8 +60,23 @@ target_link_libraries(Permadice PRIVATE
     juce::juce_recommended_lto_flags)
 
 option(PERMADICE_BUILD_UI_TESTS "Build native editor interaction tests and screenshot capture" OFF)
-if(PERMADICE_BUILD_UI_TESTS)
+option(PERMADICE_BUILD_DSP_TESTS "Build standalone Zone-1 DSP verification runner" OFF)
+
+if(PERMADICE_BUILD_UI_TESTS OR PERMADICE_BUILD_DSP_TESTS)
     enable_testing()
+endif()
+
+if(PERMADICE_BUILD_DSP_TESTS)
+    add_executable(PermadiceDspRunner
+        ../../tests/dsp_runner.cpp
+        ../../randomize-core/src/core.cpp)
+    target_include_directories(PermadiceDspRunner PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../randomize-core/include)
+    add_test(NAME permadice_dsp_live_sr COMMAND PermadiceDspRunner --mode live_sr)
+    add_test(NAME permadice_dsp_rtsan COMMAND PermadiceDspRunner --mode rtsan)
+endif()
+
+if(PERMADICE_BUILD_UI_TESTS)
     add_executable(PermadiceEditorTests Tests/EditorTests.cpp)
     target_include_directories(PermadiceEditorTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/Source

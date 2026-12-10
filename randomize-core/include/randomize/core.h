@@ -4,13 +4,23 @@
 // Per-hit randomization of seven effects (pitch, formant, panorama, ambience,
 // timing, distortion, volume) with 6 trigger modes (Transient, Sync, Midi, Drift
 // LFO, Phrase Gate, Euclidean Prob), per-module lock mask, musical pitch
-// quantization, adjustable glide smoothing, dry/wet mix, and signal telemetry.
+// quantization, adjustable glide smoothing, dry/wet mix, and lock-free telemetry.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+
+#if defined(__clang__) && defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::nonblocking)
+#define RANDOMIZE_NONBLOCKING [[clang::nonblocking]]
+#else
+#define RANDOMIZE_NONBLOCKING
+#endif
+#else
+#define RANDOMIZE_NONBLOCKING
+#endif
 
 namespace randomize {
 
@@ -24,35 +34,67 @@ inline constexpr float kDriveMaxDb        = 15.0f;
 inline constexpr float kVolumeMaxDropDb   = 28.0f;
 inline constexpr float kAmbienceMaxWet    = 0.60f;
 
-// Fixed wet-path delays (samples, at any sample rate): the pitch shifter's resting
-// read head sits half a grain back, and the formant warp's overlap-add queue adds
-// one window plus two hops. A host can pad around them to report a constant latency.
-inline constexpr int kPitchLatencySamples   = 512;
-inline constexpr int kFormantLatencySamples = 768;
+// Base wet-path delays at 44.1/48 kHz (scale by 2x at 88.2/96 kHz and 4x at
+// 176.4/192 kHz via latencyScaleForSampleRate so physical latency stays ~5.3 ms
+// and spectral/pitch resolution stays consistent across sample rates).
+inline constexpr int kPitchLatencySamples      = 256;
+inline constexpr int kFormantLatencySamples    = 256;
+inline constexpr int kDistortionLatencySamples = 4;
+
+inline constexpr int latencyScaleForSampleRate(double sampleRate) noexcept {
+    return sampleRate > 112000.0 ? 4 : (sampleRate > 56000.0 ? 2 : 1);
+}
+
+inline constexpr int pitchLatencySamples(double sampleRate) noexcept {
+    return kPitchLatencySamples * latencyScaleForSampleRate(sampleRate);
+}
+
+inline constexpr int formantLatencySamples(double sampleRate) noexcept {
+    return kFormantLatencySamples * latencyScaleForSampleRate(sampleRate);
+}
+
+// Adaptive HIIR minimum-phase oversampling latency (8x @ <=56 kHz, 4x @ <=112 kHz,
+// 2x @ >112 kHz, keeping internal saturator rate at ~352-384 kHz).
+inline constexpr int distortionOversampleFactor(double sampleRate) noexcept {
+    return 8 / latencyScaleForSampleRate(sampleRate);
+}
+
+inline constexpr int distortionLatencySamples(double sampleRate) noexcept {
+    return latencyScaleForSampleRate(sampleRate) == 4 ? 3 : 4;
+}
+
+// Branchless C1 cubic Hermite smoothstep on [0, 1] (zero trig calls).
+inline constexpr float smoothstep01(float t) noexcept {
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Maximum combined wet-path latency across all supported rates up to 192 kHz.
+inline constexpr int kMaxTotalLatencySamples =
+    kPitchLatencySamples * 4 + kFormantLatencySamples * 4 + kDistortionLatencySamples;
 
 // Timing ceiling for a 0..1 amount: cubic taper reaching kTimingMaxMs at 1.
-inline float timingCeilingMs(float amount) {
+inline float timingCeilingMs(float amount) noexcept {
     return 16.0f * amount + 144.0f * amount * amount * amount;
 }
 
 // Transient trigger: absolute detector floor (linear gain) for a 0..1 sensitivity.
-inline float transientFloorGain(float sensitivity) {
+inline float transientFloorGain(float sensitivity) noexcept {
     return 0.20f * std::pow(10.0f, -2.2f * sensitivity);
 }
 
 // Drift trigger: seconds between draws for a 0..1 sensitivity.
-inline float driftPeriodSeconds(float sensitivity) {
+inline float driftPeriodSeconds(float sensitivity) noexcept {
     const float inverse = 1.0f - sensitivity;
     return 0.10f + 2.90f * inverse * inverse;
 }
 
 // Euclidean / Prob. sync trigger: chance that a grid step draws.
-inline float syncProbability(float sensitivity) {
+inline float syncProbability(float sensitivity) noexcept {
     return 0.10f + 0.90f * sensitivity;
 }
 
 // Glide time constant between draws. Drift mode never glides faster than 0.55.
-inline float smoothingSeconds(float smooth, bool driftMode) {
+inline float smoothingSeconds(float smooth, bool driftMode) noexcept {
     const float amount = driftMode ? std::max(0.55f, smooth) : smooth;
     return 0.0020f + 0.180f * amount * amount;
 }
@@ -116,13 +158,13 @@ inline constexpr const char* kLengthDivisionNames[kNumLengthDivisions] = {
 };
 
 struct Params {
-    // Randomization amounts, 0..1 (0 = module bypassed, bit-exact path).
-    float pitch      = 0.0f; // continuous or quantized cents shift up to +-1000c at 1.0
+    // Randomization amounts, 0..1 (0 = module bypassed, bit-exact path when all 0).
+    float pitch      = 0.0f; // continuous or quantized cents shift up to -950..+600c at 1.0
     float formant    = 0.0f; // smooth spectral-envelope warp (stereo-coherent L/R)
     float panorama   = 0.0f; // constant-sum stereo pan (L = 1-u, R = 1+u)
     float ambience   = 0.0f; // stereo room/chamber reverb (early reflections + Moorer tank)
     float timing     = 0.0f; // per-transient delay offset (cubic taper, up to ~160 ms at 100%)
-    float distortion = 0.0f; // soft-clip waveshaper with randomized pre-gain
+    float distortion = 0.0f; // anti-aliased HIIR + ADAA1 tanh saturator with randomized pre-gain
     float volume     = 0.0f; // per-draw gain attenuation scaled by amount
 
     // Global controls.
@@ -145,6 +187,17 @@ struct Params {
     bool   ppqKnown         = false; // the host reported ppqPosition
     bool   transportPlaying = false;
 };
+
+inline constexpr bool anyModuleActive(const Params& p) noexcept {
+    return p.pitch > 0.0f || p.formant > 0.0f || p.panorama > 0.0f ||
+           p.ambience > 0.0f || p.timing > 0.0f || p.distortion > 0.0f || p.volume > 0.0f;
+}
+
+inline constexpr int activeLatencySamples(const Params& p, double sampleRate) noexcept {
+    return (p.pitch > 0.0f ? pitchLatencySamples(sampleRate) : 0)
+         + (p.formant > 0.0f ? formantLatencySamples(sampleRate) : 0)
+         + (p.distortion > 0.0f ? distortionLatencySamples(sampleRate) : 0);
+}
 
 // One draw's random offsets in sample-rate-independent units, so a host can save a
 // kept draw with its project and restore it exactly.
@@ -190,38 +243,38 @@ public:
     explicit RandomizeCore(float sampleRate);
     explicit RandomizeCore(float sampleRate, uint64_t seed); // deterministic (tests)
 
-    // Set all parameters atomically (host may call per block).
-    void setParams(const Params& p);
+    // Set all parameters (audio-thread safe, lock-free, no allocations).
+    void setParams(const Params& p) noexcept RANDOMIZE_NONBLOCKING;
 
     // Host-notified transient (shims/tests call this on onset).
     // In Transient/Sync: advances the draw. In Midi/Frozen: latches first draw
     // and resets DSP state on repeat calls so frozen renders are byte-identical.
-    void onTransient();
+    void onTransient() noexcept RANDOMIZE_NONBLOCKING;
 
     // Explicit MIDI note-on trigger (advances the draw when trigger == TriggerMode::Midi).
-    void onMidiNote();
+    void onMidiNote() noexcept RANDOMIZE_NONBLOCKING;
 
     // Force an immediate new random draw (e.g. from UI "ROLL / DICE" button).
-    void forceTrigger();
+    void forceTrigger() noexcept RANDOMIZE_NONBLOCKING;
 
     // Current draw, and restoring one (e.g. from a saved project). A restored draw
     // counts as the first draw, so it is not replaced on the next process().
-    DrawState getDrawState() const;
-    void setDrawState(const DrawState& draw);
+    DrawState getDrawState() const noexcept RANDOMIZE_NONBLOCKING;
+    void setDrawState(const DrawState& draw) noexcept RANDOMIZE_NONBLOCKING;
 
     // Transport start: clears DSP state and the clock, reseeds the random sequence and,
     // unless the draw is frozen, draws from it. The same seed, start position, input
     // and parameters then render the same output. Call after setParams().
-    void restart(uint64_t seed);
+    void restart(uint64_t seed) noexcept RANDOMIZE_NONBLOCKING;
 
-    // Read latest signal & randomization telemetry snapshot (lock-free).
-    Telemetry getTelemetry() const;
+    // Read latest signal & randomization telemetry snapshot (wait-free, thread-safe).
+    Telemetry getTelemetry() const noexcept RANDOMIZE_NONBLOCKING;
 
-    // Fresh state, new sample rate (engine re-inits / panic semantics).
+    // Fresh state, new sample rate (off-thread prepare / panic semantics; allocates).
     void reinit(float sampleRate);
 
     // In-place stereo processing. nframes > 0. No allocations, no locks.
-    void process(float* L, float* R, std::size_t nframes);
+    void process(float* L, float* R, std::size_t nframes) noexcept RANDOMIZE_NONBLOCKING;
 
     ~RandomizeCore();
     RandomizeCore(const RandomizeCore&) = delete;
