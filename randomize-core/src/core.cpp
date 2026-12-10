@@ -445,17 +445,21 @@ struct RandomizeCore::Impl {
     float  pitchDelayPrev = (float)kPitchLatencySamples;
     int    pitchSplicePos = 64;
 
-    // --- formant WOLA (SR-scaled: N = 256/512/1024, H = N/4, packed L+R FFT + shared envelope) ---
+    // --- formant WOLA (SR-scaled: N = 256/512/1024, H = N/4, packed L+R FFT + shared 256-pt audible-band cepstrum) ---
     static constexpr int kMaxFftN = 1024;
+    static constexpr int kCepN    = 256; // bins 0..128 cover 0..24 kHz at 48/96/192 kHz
+    static constexpr int kCepHalf = kCepN / 2;
     int    fftN      = 256;
     int    fftHop    = 64;
     size_t fftMask   = 255;
-    int    fftLifter = 24;
     std::array<float, kMaxFftN>     fWin{};
-    std::array<float, kMaxFftN>     fLifterWin{};
+    std::array<float, kCepN>        fLifterWin{};
     std::array<float, kMaxFftN / 2> fTwiddleCos{};
     std::array<float, kMaxFftN / 2> fTwiddleSin{};
     std::array<int,   kMaxFftN>     fBitRev{};
+    std::array<float, kCepN / 2>    fCepTwiddleCos{};
+    std::array<float, kCepN / 2>    fCepTwiddleSin{};
+    std::array<int,   kCepN>        fCepBitRev{};
     float  fInput[2][kMaxFftN]    = {};
     float  fOla[2][kMaxFftN]      = {};
     float  fOutQueue[2][kMaxFftN] = {};
@@ -517,52 +521,54 @@ struct RandomizeCore::Impl {
     explicit Impl(float sampleRate) { reset(sampleRate); }
 
     void configureFftTables() {
-        fftN      = kFormantLatencySamples * srScale;
-        fftHop    = fftN / 4;
-        fftMask   = (size_t)(fftN - 1);
-        fftLifter = 24 * srScale;
+        fftN    = kFormantLatencySamples * srScale;
+        fftHop  = fftN / 4;
+        fftMask = (size_t)(fftN - 1);
 
         for (int i = 0; i < fftN; ++i) {
             fWin[(size_t)i] = (float)(0.5 * (1.0 - std::cos(2.0 * kPiD * (double)i / (double)fftN)));
         }
-        // Smooth raised-cosine taper on the upper quarter of the cepstral lifter to avoid Gibbs ripple.
-        const int taperStart = (fftLifter * 3) / 4;
-        for (int i = 0; i < fftN; ++i) {
-            const int q = std::min(i, fftN - i);
+        // Smooth raised-cosine taper on the upper quarter of the 256-pt cepstral lifter (lifter = 24).
+        constexpr int kLifter = 24;
+        constexpr int kTaperStart = (kLifter * 3) / 4;
+        for (int i = 0; i < kCepN; ++i) {
+            const int q = std::min(i, kCepN - i);
             float w = 0.0f;
-            if (q <= taperStart) {
+            if (q <= kTaperStart) {
                 w = 1.0f;
-            } else if (q < fftLifter) {
-                const double t = (double)(q - taperStart) / (double)(fftLifter - taperStart);
+            } else if (q < kLifter) {
+                const double t = (double)(q - kTaperStart) / (double)(kLifter - kTaperStart);
                 w = (float)(0.5 * (1.0 + std::cos(kPiD * t)));
             }
             fLifterWin[(size_t)i] = w;
         }
-        // Precomputed twiddle factors in double precision (W_N^k = cos(2*pi*k/N) - j*sin(2*pi*k/N))
-        for (int k = 0; k < fftN / 2; ++k) {
-            const double ang = 2.0 * kPiD * (double)k / (double)fftN;
-            fTwiddleCos[(size_t)k] = (float)std::cos(ang);
-            fTwiddleSin[(size_t)k] = (float)std::sin(ang);
-        }
-        // Precomputed bit-reversal permutation
-        int bits = 0;
-        for (int tmp = fftN; tmp > 1; tmp >>= 1) ++bits;
-        for (int i = 0; i < fftN; ++i) {
-            int rev = 0;
-            int x = i;
-            for (int b = 0; b < bits; ++b) {
-                rev = (rev << 1) | (x & 1);
-                x >>= 1;
+        auto buildTables = [](int n, float* twCos, float* twSin, int* bitRev) {
+            for (int k = 0; k < n / 2; ++k) {
+                const double ang = 2.0 * kPiD * (double)k / (double)n;
+                twCos[k] = (float)std::cos(ang);
+                twSin[k] = (float)std::sin(ang);
             }
-            fBitRev[(size_t)i] = rev;
-        }
+            int bits = 0;
+            for (int tmp = n; tmp > 1; tmp >>= 1) ++bits;
+            for (int i = 0; i < n; ++i) {
+                int rev = 0, x = i;
+                for (int b = 0; b < bits; ++b) {
+                    rev = (rev << 1) | (x & 1);
+                    x >>= 1;
+                }
+                bitRev[i] = rev;
+            }
+        };
+        buildTables(fftN,  fTwiddleCos.data(),    fTwiddleSin.data(),    fBitRev.data());
+        buildTables(kCepN, fCepTwiddleCos.data(), fCepTwiddleSin.data(), fCepBitRev.data());
     }
 
     // Radix-2 complex FFT using precomputed double-precision twiddles (zero trig, zero alloc).
-    void fft(float* re, float* im, bool inverse) const noexcept RANDOMIZE_NONBLOCKING {
-        const int n = fftN;
+    static void runRadix2Fft(float* re, float* im, int n, bool inverse,
+                             const float* twCos, const float* twSin,
+                             const int* bitRev) noexcept RANDOMIZE_NONBLOCKING {
         for (int i = 0; i < n; ++i) {
-            const int j = fBitRev[(size_t)i];
+            const int j = bitRev[i];
             if (i < j) {
                 std::swap(re[i], re[j]);
                 std::swap(im[i], im[j]);
@@ -575,8 +581,8 @@ struct RandomizeCore::Impl {
             for (int i = 0; i < n; i += len) {
                 int tw = 0;
                 for (int k = 0; k < half; ++k, tw += step) {
-                    const float cwr = fTwiddleCos[(size_t)tw];
-                    const float cwi = sign * fTwiddleSin[(size_t)tw];
+                    const float cwr = twCos[tw];
+                    const float cwi = sign * twSin[tw];
                     const float ur = re[i + k], ui = im[i + k];
                     const float vr = re[i + k + half] * cwr - im[i + k + half] * cwi;
                     const float vi = re[i + k + half] * cwi + im[i + k + half] * cwr;
@@ -594,6 +600,14 @@ struct RandomizeCore::Impl {
                 im[i] *= inv;
             }
         }
+    }
+
+    inline void fft(float* re, float* im, bool inverse) const noexcept RANDOMIZE_NONBLOCKING {
+        runRadix2Fft(re, im, fftN, inverse, fTwiddleCos.data(), fTwiddleSin.data(), fBitRev.data());
+    }
+
+    inline void fftCep(float* re, float* im, bool inverse) const noexcept RANDOMIZE_NONBLOCKING {
+        runRadix2Fft(re, im, kCepN, inverse, fCepTwiddleCos.data(), fCepTwiddleSin.data(), fCepBitRev.data());
     }
 
     void reset(float sampleRate) {
@@ -1043,11 +1057,19 @@ struct RandomizeCore::Impl {
             const float e = errAt(S);
             if (e < bestErr) { bestErr = e; bestS = S; }
         }
-        const int rLo = std::max(minS, bestS - coarseStep + 1);
-        const int rHi = std::min(maxS, bestS + coarseStep - 1);
-        for (int S = rLo; S <= rHi; ++S) {
+        const int rLo = std::max(minS, bestS - coarseStep + srScale);
+        const int rHi = std::min(maxS, bestS + coarseStep - srScale);
+        for (int S = rLo; S <= rHi; S += srScale) {
             const float e = errAt(S);
             if (e < bestErr) { bestErr = e; bestS = S; }
+        }
+        if (srScale > 1) {
+            const int fLo = std::max(minS, bestS - srScale + 1);
+            const int fHi = std::min(maxS, bestS + srScale - 1);
+            for (int S = fLo; S <= fHi; ++S) {
+                const float e = errAt(S);
+                if (e < bestErr) { bestErr = e; bestS = S; }
+            }
         }
         return shiftUp ? (curDelay + (float)bestS) : (curDelay - (float)bestS);
     }
@@ -1104,40 +1126,42 @@ struct RandomizeCore::Impl {
                     rIm[k] = 0.5f * (zRe[m] - zRe[k]);
                 }
 
-                // Shared stereo log-RMS spectrum -> tapered real-even cepstrum
-                float cepRe[kMaxFftN];
-                float cepIm[kMaxFftN];
-                for (int k = 0; k <= half; ++k) {
+                // Shared stereo audible-band (0..24 kHz -> 129 bins) log-RMS -> 256-pt tapered cepstrum.
+                // Keeping cepstrum fixed at 256 pts gives identical spectral resolution across 48/96/192 kHz
+                // while eliminating 5x ultrasonic FFT/transcendental burst overhead at 192 kHz.
+                float cepRe[kCepN];
+                float cepIm[kCepN];
+                for (int k = 0; k <= kCepHalf; ++k) {
                     const float pwr = 0.5f * (lRe[k] * lRe[k] + lIm[k] * lIm[k]
                                             + rRe[k] * rRe[k] + rIm[k] * rIm[k]);
                     cepRe[k] = 0.5f * std::log(pwr + 1.0e-24f);
                     cepIm[k] = 0.0f;
                 }
-                for (int k = 1; k < half; ++k) {
-                    cepRe[N - k] = cepRe[k];
-                    cepIm[N - k] = 0.0f;
+                for (int k = 1; k < kCepHalf; ++k) {
+                    cepRe[kCepN - k] = cepRe[k];
+                    cepIm[kCepN - k] = 0.0f;
                 }
-                fft(cepRe, cepIm, false);
-                for (int i = 0; i < N; ++i) {
+                fftCep(cepRe, cepIm, false);
+                for (int i = 0; i < kCepN; ++i) {
                     const float lw = fLifterWin[(size_t)i];
                     cepRe[i] *= lw;
                     cepIm[i] *= lw;
                 }
-                fft(cepRe, cepIm, true);
+                fftCep(cepRe, cepIm, true);
 
-                float mag[kMaxFftN / 2 + 1];
-                for (int k = 0; k <= half; ++k) {
+                float mag[kCepHalf + 1];
+                for (int k = 0; k <= kCepHalf; ++k) {
                     mag[k] = std::exp(clampf(cepRe[k], -30.0f, 30.0f));
                 }
 
                 float eBefore = 0.0f, eAfter = 0.0f;
-                for (int k = 1; k <= half; ++k) {
+                for (int k = 1; k <= kCepHalf; ++k) {
                     const float pBefore = lRe[k] * lRe[k] + lIm[k] * lIm[k]
                                         + rRe[k] * rRe[k] + rIm[k] * rIm[k];
                     eBefore += pBefore;
-                    const float srcBin = clampf((float)k / ratio, 1.0f, (float)half);
+                    const float srcBin = clampf((float)k / ratio, 1.0f, (float)kCepHalf);
                     const int i0 = (int)srcBin;
-                    const int i1 = std::min(i0 + 1, half);
+                    const int i1 = std::min(i0 + 1, kCepHalf);
                     const float frac = srcBin - (float)i0;
                     const float warped = mag[i0] + frac * (mag[i1] - mag[i0]);
                     const float g = clampf(warped / (mag[k] + 1.0e-12f), 0.05f, 20.0f);

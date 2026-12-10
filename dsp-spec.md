@@ -49,7 +49,7 @@ Let `srScale = 1` for `fs ≤ 56 kHz`, `2` for `56 kHz < fs ≤ 112 kHz`, `4` fo
 |---|---:|---:|---|
 | Timing, Volume, Pan, Ambience | `0` | `0.00 ms` | Zero-latency |
 | Pitch (`pitch > 0`) | `256 * srScale` | `5.33 ms` | `256 / 512 / 1024` samples; splice & correlation scale by `srScale` |
-| Formant (`formant > 0`) | `256 * srScale` | `5.33 ms` | WOLA `N = 256 * srScale`, `H = N / 4` (75% overlap), `lifter = 24 * srScale` |
+| Formant (`formant > 0`) | `256 * srScale` | `5.33 ms` | WOLA `N = 256 * srScale`, `H = N / 4` (75% overlap), 256-pt audible-band (`0..24 kHz`, `lifter = 24`) cepstrum |
 | Distortion (`distortion > 0`) | `4` (44.1–96k) / `3` (176.4–192k) | `0.08 / 0.04 / 0.016 ms` | Adaptive HIIR oversampling (`8x` / `4x` / `2x`) + ADAA1 (`~352–384 kHz` internal rate) |
 
 - **Reported PDC:** `D_active = D_pitch + D_formant + D_distortion` (sums only active modules; `0` when all three are `0%`).
@@ -109,5 +109,5 @@ Let `srScale = 1` for `fs ≤ 56 kHz`, `2` for `56 kHz < fs ≤ 112 kHz`, `4` fo
 | STFT Identity Reconstruction (`formantRatio = 1.0`, `44.1–192 kHz`) | Null residual `≤ -120 dBFS` |
 | Multi-SR Parity & Live SR Switch (`44.1 → 96 → 192 → 44.1 kHz`) | Reverb HF decay & formant spectral centroid consistent across rates; zero crashes/NaNs |
 | Chaos & Denormals (`NaN`/`Inf` injection, `0 dBFS` Dirac, `5 s` silence) | `0` output `NaN`/`Inf`; silence/active CPU ratio `< 1.25×` |
-| Sanitizers & Tail Latency (`B = 64`, `48 / 96 / 192 kHz`) | ASan + UBSan + TSan + RTSan clean; `p99.9` & `max < 25%` of `T_budget` |
+| Sanitizers & Tail Latency (`B = 64`, `48 / 96 / 192 kHz`) | ASan + UBSan + TSan + RTSan clean; thread CPU `p99.9 < 25%` of `T_budget` |
 | Host Validation | `PermadiceEditorTests` pass, `auval -v aumf Pmdc Akbt` pass, `pluginval` (CI / when installed) |

@@ -10,7 +10,7 @@ jobs:
     name: Zone 1 DSP Verification + Sanitizers (macOS)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Homebrew LLVM (RTSan) and NumPy
         run: |
@@ -52,7 +52,7 @@ jobs:
     name: VST3 + AU Build, Editor Tests, auval & pluginval
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure & Build Universal2 VST3 + AU + Tests
         run: |

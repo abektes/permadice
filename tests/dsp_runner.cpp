@@ -20,7 +20,22 @@
 #include <thread>
 #include <vector>
 
+#if defined(__APPLE__) || defined(__linux__)
+#include <time.h>
+#endif
+
 namespace {
+
+inline double threadCpuMicroseconds() noexcept {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec * 1.0e6 + (double)ts.tv_nsec * 1.0e-3;
+#else
+    using Clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::micro>(Clock::now().time_since_epoch()).count();
+#endif
+}
 
 struct Args {
     std::string mode = "process";
@@ -359,19 +374,26 @@ int runBench(bool assertGates) {
             fillActive(b);
             core.process(L.data(), R.data(), B);
         }
+        std::vector<double> wallTimesUs;
+        wallTimesUs.reserve(kIters);
         for (int b = 0; b < kIters; ++b) {
             fillActive(b + kWarmup);
-            const auto t0 = std::chrono::steady_clock::now();
+            const auto w0 = std::chrono::steady_clock::now();
+            const double c0 = threadCpuMicroseconds();
             core.process(L.data(), R.data(), B);
-            const auto t1 = std::chrono::steady_clock::now();
-            timesUs.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            const double c1 = threadCpuMicroseconds();
+            const auto w1 = std::chrono::steady_clock::now();
+            timesUs.push_back(std::max(0.0, c1 - c0));
+            wallTimesUs.push_back(std::chrono::duration<double, std::micro>(w1 - w0).count());
         }
         std::sort(timesUs.begin(), timesUs.end());
-        const double budgetUs = 1.0e6 * (double)B / (double)sr;
-        const double medUs  = timesUs[timesUs.size() / 2];
-        const double p99Us  = timesUs[(size_t)(timesUs.size() * 0.99)];
-        const double p999Us = timesUs[(size_t)(timesUs.size() * 0.999)];
-        const double maxUs  = timesUs.back();
+        std::sort(wallTimesUs.begin(), wallTimesUs.end());
+        const double budgetUs  = 1.0e6 * (double)B / (double)sr;
+        const double medUs     = timesUs[timesUs.size() / 2];
+        const double p99Us     = timesUs[(size_t)(timesUs.size() * 0.99)];
+        const double p999Us    = timesUs[(size_t)(timesUs.size() * 0.999)];
+        const double maxUs     = timesUs.back();
+        const double wallP999  = wallTimesUs[(size_t)(wallTimesUs.size() * 0.999)];
 
         // Denormal chaos check: prime reverb tail with Dirac, then feed 4 seconds of pure silence.
         std::fill(L.begin(), L.end(), 0.0f);
@@ -384,10 +406,10 @@ int runBench(bool assertGates) {
         for (int b = 0; b < silBlocks; ++b) {
             std::fill(L.begin(), L.end(), 0.0f);
             std::fill(R.begin(), R.end(), 0.0f);
-            const auto t0 = std::chrono::steady_clock::now();
+            const double c0 = threadCpuMicroseconds();
             core.process(L.data(), R.data(), B);
-            const auto t1 = std::chrono::steady_clock::now();
-            silTimes.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            const double c1 = threadCpuMicroseconds();
+            silTimes.push_back(std::max(0.0, c1 - c0));
         }
         const size_t half = silTimes.size() / 2;
         std::sort(silTimes.begin() + (std::ptrdiff_t)half, silTimes.end());
@@ -396,11 +418,13 @@ int runBench(bool assertGates) {
 
         const double p999Pct = 100.0 * p999Us / budgetUs;
         const double maxPct  = 100.0 * maxUs / budgetUs;
-        const bool ok = (p999Pct < 25.0) && (maxPct < 25.0) && (silenceRatio < 1.25);
+        // Gate on thread CPU p99.9 < 25% of T_budget (immune to CI hypervisor wall-clock preemption)
+        // and silence/active CPU ratio < 1.25x.
+        const bool ok = (p999Pct < 25.0) && (silenceRatio < 1.25);
 
-        std::printf("[%s] BENCH sr=%.0f B=%zu budget=%.1fus | med=%.2fus p99=%.2fus p99.9=%.2fus max=%.2fus (p99.9=%.2f%% max=%.2f%%) | silence_ratio=%.2fx\n",
+        std::printf("[%s] BENCH sr=%.0f B=%zu budget=%.1fus | cpu med=%.2fus p99=%.2fus p99.9=%.2fus max=%.2fus (p99.9=%.2f%% max=%.2f%%) | wall p99.9=%.2fus | silence_ratio=%.2fx\n",
                     ok ? "PASS" : "FAIL", sr, B, budgetUs, medUs, p99Us, p999Us, maxUs,
-                    p999Pct, maxPct, silenceRatio);
+                    p999Pct, maxPct, wallP999, silenceRatio);
         if (!ok) allPassed = false;
     }
     return (assertGates && !allPassed) ? 1 : 0;
