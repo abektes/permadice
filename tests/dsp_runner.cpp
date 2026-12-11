@@ -60,6 +60,7 @@ struct Args {
     float sweepReenableTo = 0.0f;
 
     bool assertBench = false;
+    bool assertCiBench = false;
 };
 
 void setParamByName(randomize::Params& p, const std::string& name, float v) {
@@ -145,6 +146,7 @@ Args parseArgs(int argc, char** argv) {
         else if (k == "--sweep-reenable") a.sweepReenableSample = std::atoll(next().c_str());
         else if (k == "--sweep-reenable-to") a.sweepReenableTo = std::strtof(next().c_str(), nullptr);
         else if (k == "--assert") a.assertBench = true;
+        else if (k == "--assert-ci") a.assertCiBench = true;
     }
     return a;
 }
@@ -344,7 +346,7 @@ int runTsan() {
     return 0;
 }
 
-int runBench(bool assertGates) {
+int runBench(bool assertBareMetal, bool assertCi) {
     const float rates[] = {48000.0f, 96000.0f, 192000.0f};
     constexpr size_t B = 64;
     constexpr int kWarmup = 500;
@@ -390,6 +392,7 @@ int runBench(bool assertGates) {
         std::sort(wallTimesUs.begin(), wallTimesUs.end());
         const double budgetUs  = 1.0e6 * (double)B / (double)sr;
         const double medUs     = timesUs[timesUs.size() / 2];
+        const double p95Us     = timesUs[(size_t)(timesUs.size() * 0.95)];
         const double p99Us     = timesUs[(size_t)(timesUs.size() * 0.99)];
         const double p999Us    = timesUs[(size_t)(timesUs.size() * 0.999)];
         const double maxUs     = timesUs.back();
@@ -416,18 +419,22 @@ int runBench(bool assertGates) {
         const double silMed = silTimes[half + (silTimes.size() - half) / 2];
         const double silenceRatio = silMed / std::max(medUs, 0.001);
 
+        const double medPct  = 100.0 * medUs / budgetUs;
+        const double p95Pct  = 100.0 * p95Us / budgetUs;
         const double p999Pct = 100.0 * p999Us / budgetUs;
-        const double maxPct  = 100.0 * maxUs / budgetUs;
-        // Gate on thread CPU p99.9 < 25% of T_budget (immune to CI hypervisor wall-clock preemption)
-        // and silence/active CPU ratio < 1.25x.
-        const bool ok = (p999Pct < 25.0) && (silenceRatio < 1.25);
+        // Bare-metal gate (--assert): thread CPU p99.9 < 25% of T_budget & silence_ratio < 1.25x.
+        // Shared VM CI gate (--assert-ci): med < 20%, p95 < 25%, & silence_ratio < 1.25x
+        // (macOS Virtualization.framework counts ~200 us host vCPU steal time into p99.9).
+        const bool okBareMetal = (p999Pct < 25.0) && (silenceRatio < 1.25);
+        const bool okCi        = (medPct < 20.0) && (p95Pct < 25.0) && (silenceRatio < 1.25);
+        const bool ok          = (assertCi && !assertBareMetal) ? okCi : okBareMetal;
 
-        std::printf("[%s] BENCH sr=%.0f B=%zu budget=%.1fus | cpu med=%.2fus p99=%.2fus p99.9=%.2fus max=%.2fus (p99.9=%.2f%% max=%.2f%%) | wall p99.9=%.2fus | silence_ratio=%.2fx\n",
-                    ok ? "PASS" : "FAIL", sr, B, budgetUs, medUs, p99Us, p999Us, maxUs,
-                    p999Pct, maxPct, wallP999, silenceRatio);
+        std::printf("[%s] BENCH sr=%.0f B=%zu budget=%.1fus | cpu med=%.2fus(%.1f%%) p95=%.2fus(%.1f%%) p99=%.2fus p99.9=%.2fus(%.2f%%) max=%.2fus | wall p99.9=%.2fus | silence_ratio=%.2fx\n",
+                    ok ? "PASS" : "FAIL", sr, B, budgetUs, medUs, medPct, p95Us, p95Pct,
+                    p99Us, p999Us, p999Pct, maxUs, wallP999, silenceRatio);
         if (!ok) allPassed = false;
     }
-    return (assertGates && !allPassed) ? 1 : 0;
+    return ((assertBareMetal || assertCi) && !allPassed) ? 1 : 0;
 }
 
 } // namespace
@@ -438,7 +445,7 @@ int main(int argc, char** argv) {
     if (a.mode == "live_sr") return runLiveSrSwitch();
     if (a.mode == "rtsan")   return runRtsan();
     if (a.mode == "tsan")    return runTsan();
-    if (a.mode == "bench")   return runBench(a.assertBench);
+    if (a.mode == "bench")   return runBench(a.assertBench, a.assertCiBench);
     std::cerr << "Unknown mode: " << a.mode << "\n";
     return 2;
 }

@@ -1702,17 +1702,9 @@ void RandomizeCore::process(float* L, float* R, std::size_t nframes) noexcept RA
             impl_->curFormantRatio = impl_->d.formantRatio;
         }
 
-        const float pitchMix = (impl_->pitchWarmup > 0) ? 0.0f
-            : (impl_->pitchXfade < impl_->entryXfadeSamples
-                ? smoothstep01((float)impl_->pitchXfade * invEntryXfade)
-                : 1.0f);
         const float pitchSpliceK = (impl_->pitchSplicePos < impl_->pitchSpliceXfade)
             ? smoothstep01((float)impl_->pitchSplicePos * invPitchSplice)
             : 1.0f;
-        const float formantMix = (impl_->formantWarmup > 0) ? 0.0f
-            : (impl_->formantXfade < impl_->entryXfadeSamples
-                ? smoothstep01((float)impl_->formantXfade * invEntryXfade)
-                : 1.0f);
 
         float xL = dryL;
         float xR = dryR;
@@ -1737,25 +1729,45 @@ void RandomizeCore::process(float* L, float* R, std::size_t nframes) noexcept RA
             }
         }
 
-        // 2. Pitch (Cubic Hermite pitch-synchronous shifter; smooth fade-in and fade-out)
+        // 2. Pitch (Cubic Hermite pitch-synchronous shifter; equal-power fade-in/out across delayed path)
         const bool runPitch = (p.pitch > 0.0f) || (impl_->pitchXfade > 0);
         if (runPitch) {
             const float wetL = impl_->processPitch(0, xL, pitchSpliceK);
             const float wetR = impl_->processPitch(1, xR, pitchSpliceK);
-            xL = (pitchMix < 1.0f) ? (xL + pitchMix * (wetL - xL)) : wetL;
-            xR = (pitchMix < 1.0f) ? (xR + pitchMix * (wetR - xR)) : wetR;
+            if (impl_->pitchWarmup == 0) {
+                if (impl_->pitchXfade < impl_->entryXfadeSamples) {
+                    const float theta = (0.5f * kPi) * ((float)impl_->pitchXfade * invEntryXfade);
+                    const float wDry = std::cos(theta);
+                    const float wWet = std::sin(theta);
+                    xL = wDry * xL + wWet * wetL;
+                    xR = wDry * xR + wWet * wetR;
+                } else {
+                    xL = wetL;
+                    xR = wetR;
+                }
+            }
         } else {
             impl_->pitchBuf[0][impl_->pitchWrite] = xL;
             impl_->pitchBuf[1][impl_->pitchWrite] = xR;
         }
 
-        // 3. Formant (stereo-packed WOLA cepstral warp; smooth fade-in and fade-out)
+        // 3. Formant (stereo-packed WOLA cepstral warp; equal-power fade-in/out across delayed path)
         const bool runFormant = (p.formant > 0.0f) || (impl_->formantXfade > 0);
         if (runFormant) {
             float wetL = 0.0f, wetR = 0.0f;
             impl_->processFormantStereo(xL, xR, impl_->curFormantRatio, wetL, wetR);
-            xL = (formantMix < 1.0f) ? (xL + formantMix * (wetL - xL)) : wetL;
-            xR = (formantMix < 1.0f) ? (xR + formantMix * (wetR - xR)) : wetR;
+            if (impl_->formantWarmup == 0) {
+                if (impl_->formantXfade < impl_->entryXfadeSamples) {
+                    const float theta = (0.5f * kPi) * ((float)impl_->formantXfade * invEntryXfade);
+                    const float wDry = std::cos(theta);
+                    const float wWet = std::sin(theta);
+                    xL = wDry * xL + wWet * wetL;
+                    xR = wDry * xR + wWet * wetR;
+                } else {
+                    xL = wetL;
+                    xR = wetR;
+                }
+            }
         } else {
             impl_->fInput[0][impl_->fWritePos] = xL;
             impl_->fInput[1][impl_->fWritePos] = xR;

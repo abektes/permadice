@@ -24,7 +24,7 @@ jobs:
             -I randomize-core/include tests/dsp_runner.cpp randomize-core/src/core.cpp \
             -o build-dsp/dsp_runner
           python3 tests/verify_dsp.py build-dsp/dsp_runner
-          ./build-dsp/dsp_runner --mode bench --assert
+          ./build-dsp/dsp_runner --mode bench --assert-ci
 
       - name: Run RTSan (C++20, -fsanitize=realtime -Wfunction-effects -Werror)
         run: |

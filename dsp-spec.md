@@ -80,7 +80,7 @@ Let `srScale = 1` for `fs ≤ 56 kHz`, `2` for `56 kHz < fs ≤ 112 kHz`, `4` fo
    - Sample-rate-invariant comb lowpass damping: `a_sr = pow(d.ambDamp, 44100 / fs)`, smoothed per sample alongside `curAmbWet`, `curAmbFeedback`, `curAmbEarlyGain`.
    - Smooth fade-out when `ambience` drops to `0%`, clearing delay buffers once faded below `-100 dB` (no stale tail replay on re-enable).
 5. **Smoothing & Crossfades (Ch. 1, 5, 12):**
-   - All smoothing time constants and crossfades (`kEntryXfadeSec = 1.5 ms`, `padXfade = 5.5 ms`, `dryXfade = 3.0 ms`, `declickXfade = 2.0 ms`, module gate ramps `= 5.0 ms`) are expressed in **seconds** (never fixed sample counts).
+   - All smoothing time constants and crossfades (`kEntryXfadeSec = 3.0 ms` equal-power quarter-sine for delayed Pitch/Formant entry/exit, `padXfade = 5.5 ms`, `dryXfade = 3.0 ms`, `declickXfade = 2.0 ms`, module gate ramps `= 5.0 ms`) are expressed in **seconds** (never fixed sample counts).
    - Portable denormal flushing (`|x| < 1e-24 → 0`) on all recursive core states.
 
 ---
@@ -109,5 +109,5 @@ Let `srScale = 1` for `fs ≤ 56 kHz`, `2` for `56 kHz < fs ≤ 112 kHz`, `4` fo
 | STFT Identity Reconstruction (`formantRatio = 1.0`, `44.1–192 kHz`) | Null residual `≤ -120 dBFS` |
 | Multi-SR Parity & Live SR Switch (`44.1 → 96 → 192 → 44.1 kHz`) | Reverb HF decay & formant spectral centroid consistent across rates; zero crashes/NaNs |
 | Chaos & Denormals (`NaN`/`Inf` injection, `0 dBFS` Dirac, `5 s` silence) | `0` output `NaN`/`Inf`; silence/active CPU ratio `< 1.25×` |
-| Sanitizers & Tail Latency (`B = 64`, `48 / 96 / 192 kHz`) | ASan + UBSan + TSan + RTSan clean; thread CPU `p99.9 < 25%` of `T_budget` |
+| Sanitizers & Tail Latency (`B = 64`, `48 / 96 / 192 kHz`) | ASan + UBSan + TSan + RTSan clean; bare-metal thread CPU `p99.9 < 25%` (`--assert`); virtualized CI `med < 20%`, `p95 < 25%` (`--assert-ci`) |
 | Host Validation | `PermadiceEditorTests` pass, `auval -v aumf Pmdc Akbt` pass, `pluginval` (CI / when installed) |
