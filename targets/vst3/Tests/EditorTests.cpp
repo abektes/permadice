@@ -5,6 +5,7 @@
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #if JUCE_MAC
@@ -396,19 +397,21 @@ void checkNoDropouts() {
         for (size_t i = from + 1; i < to; ++i) m = std::max(m, std::abs(v[i] - v[i - 1]));
         return m;
     };
-    struct Step { const char* name; float pitch, formant; const char* id; float off, on; float minLevel; };
-    // Formant switching on from zero needs ~1000 samples of analysis history, so its
-    // output fades in over a few milliseconds; a gap reads ~0.0001 of steady.
-    for (const Step& k : {Step{"un-bypass (pitch)", 0.5f, 0.0f, "bypass", 1.0f, 0.0f, 0.5f},
-                          Step{"un-bypass (pitch + formant)", 0.5f, 0.5f, "bypass", 1.0f, 0.0f, 0.1f},
-                          Step{"pitch on", 0.0f, 0.0f, "pitch", 0.0f, 0.5f, 0.5f},
-                          Step{"formant on", 0.5f, 0.0f, "formant", 0.0f, 0.5f, 0.1f}}) {
+    struct Step { const char* name; float pitch, formant, pan; const char* id; float off, on; float minLevel; };
+    for (const Step& k : {Step{"un-bypass (pitch)", 0.5f, 0.0f, 0.3f, "bypass", 1.0f, 0.0f, 0.5f},
+                          Step{"un-bypass (pitch + formant)", 0.5f, 0.5f, 0.3f, "bypass", 1.0f, 0.0f, 0.1f},
+                          Step{"pitch on", 0.0f, 0.0f, 0.3f, "pitch", 0.0f, 0.5f, 0.5f},
+                          Step{"formant on", 0.5f, 0.0f, 0.3f, "formant", 0.0f, 0.5f, 0.5f},
+                          Step{"pitch on from init", 0.0f, 0.0f, 0.0f, "pitch", 0.0f, 0.5f, 0.5f},
+                          Step{"formant on from init", 0.0f, 0.0f, 0.0f, "formant", 0.0f, 0.5f, 0.5f},
+                          Step{"pitch off", 0.5f, 0.0f, 0.3f, "pitch", 0.5f, 0.0f, 0.5f},
+                          Step{"formant off", 0.5f, 0.5f, 0.3f, "formant", 0.5f, 0.0f, 0.5f}}) {
         int64_t clock = 0;
         PermadiceAudioProcessor p;
         prepare(p);
         setParam(p, "pitch", k.pitch);
         setParam(p, "formant", k.formant);
-        setParam(p, "panorama", 0.3f); // keeps the effect path active when pitch is off
+        setParam(p, "panorama", k.pan);
         setParam(p, "freeze_draw", 1.0f);
         setParam(p, k.id, k.off);
         run(p, clock, 24000, 512, tone);
@@ -434,16 +437,29 @@ void checkNoDropouts() {
 }
 
 void checkLatencyAlignment() {
-    struct Case { const char* name; float pitch, formant, mix; };
-    for (const Case& k : {Case{"dry only", 0.0f, 0.0f, 1.0f}, Case{"pitch, 50% mix", 0.01f, 0.0f, 0.5f},
-                          Case{"formant, 50% mix", 0.0f, 0.01f, 0.5f}, Case{"both, 50% mix", 0.01f, 0.01f, 0.5f}}) {
+    struct Case { const char* name; float pitch, formant, dist, pan, mix; int expected; };
+    for (const Case& k : {
+             Case{"dry only",              0.0f,  0.0f,  0.0f, 0.0f, 1.0f, 0},
+             Case{"zero-latency modules",  0.0f,  0.0f,  0.0f, 0.4f, 0.5f, 0},
+             Case{"distortion, 50% mix",   0.0f,  0.0f,  0.5f, 0.4f, 0.5f, randomize::distortionLatencySamples(48000.0)},
+             Case{"pitch, 50% mix",        0.01f, 0.0f,  0.0f, 0.0f, 0.5f, randomize::pitchLatencySamples(48000.0)},
+             Case{"formant, 50% mix",      0.0f,  0.01f, 0.0f, 0.0f, 0.5f, randomize::formantLatencySamples(48000.0)},
+             Case{"all three, 50% mix",    0.01f, 0.01f, 0.5f, 0.0f, 0.5f,
+                  randomize::pitchLatencySamples(48000.0)
+                + randomize::formantLatencySamples(48000.0)
+                + randomize::distortionLatencySamples(48000.0)}}) {
         int64_t clock = 0;
         PermadiceAudioProcessor p;
         prepare(p);
-        expect(p.getLatencySamples() == 1280, "Reported latency must stay constant at 1280 samples");
+        expect(p.getLatencySamples() == 0, "Default Init latency must be 0 samples");
         setParam(p, "pitch", k.pitch);
         setParam(p, "formant", k.formant);
+        setParam(p, "distortion", k.dist);
+        setParam(p, "panorama", k.pan);
         setParam(p, "mix", k.mix);
+        expect(p.getLatencySamples() == k.expected,
+               juce::String("Unexpected reported latency for ") + k.name + ": got "
+               + juce::String(p.getLatencySamples()) + ", expected " + juce::String(k.expected));
         run(p, clock, 9600, 512, [](int64_t) { return 0.0f; });
         const int64_t at = clock;
         const auto out = run(p, clock, 4096, 512, [at](int64_t n) { return n == at ? 1.0f : 0.0f; });
@@ -451,14 +467,78 @@ void checkLatencyAlignment() {
         float early = 0.0f;
         for (int i = 0; i < (int)out.size(); ++i) {
             if (std::abs(out[(size_t)i]) > std::abs(out[(size_t)peakAt])) peakAt = i;
-            if (i < 1260) early = std::max(early, std::abs(out[(size_t)i]));
+            if (i < k.expected - 20) early = std::max(early, std::abs(out[(size_t)i]));
         }
         // A granular pitch shifter's read head drifts by design, so pitch cases get a window.
-        expect(std::abs(peakAt - 1280) <= (k.pitch > 0.0f ? 48 : 0),
+        expect(std::abs(peakAt - k.expected) <= (k.pitch > 0.0f ? 48 : 0),
                juce::String("Output not aligned to the reported latency: ") + k.name
-               + " (peak at " + juce::String(peakAt) + ")");
+               + " (peak at " + juce::String(peakAt) + ", expected " + juce::String(k.expected) + ")");
         expect(early < 0.02f, juce::String("Dry and wet arrive apart (flam): ") + k.name);
+
+        // Bypass must preserve reported latency so toggling bypass never triggers a PDC glitch.
+        setParam(p, "bypass", 1.0f);
+        expect(p.getLatencySamples() == k.expected,
+               juce::String("Bypass changed reported latency for ") + k.name);
     }
+
+    // Factory presets report only the latency of active Pitch/Formant/Distortion modules.
+    PermadiceAudioProcessor presetProc;
+    prepare(presetProc);
+    for (int i = 0; i < PermadiceAudioProcessor::kNumPresets; ++i) {
+        presetProc.setCurrentProgram(i);
+        const auto& pr = PermadiceAudioProcessor::kFactoryPresets[i];
+        randomize::Params prP{};
+        prP.pitch = pr.pitch;
+        prP.formant = pr.formant;
+        prP.distortion = pr.distortion;
+        const int expected = randomize::activeLatencySamples(prP, 48000.0);
+        expect(presetProc.getLatencySamples() == expected,
+               juce::String("Preset latency mismatch for ") + pr.name + ": got "
+               + juce::String(presetProc.getLatencySamples()) + ", expected " + juce::String(expected));
+    }
+
+    // A/B slot switching and project state restore keep reported latency in sync.
+    PermadiceAudioProcessor ab;
+    prepare(ab);
+    expect(ab.getLatencySamples() == 0, "Slot A initial latency must be 0");
+    ab.setActiveSlot(1);
+    setParam(ab, "pitch", 0.5f);
+    setParam(ab, "formant", 0.5f);
+    expect(ab.getLatencySamples() == randomize::kPitchLatencySamples + randomize::kFormantLatencySamples,
+           "Slot B latency must reflect pitch + formant");
+    juce::MemoryBlock saved;
+    ab.getStateInformation(saved);
+    ab.setActiveSlot(0);
+    expect(ab.getLatencySamples() == 0, "Switching back to Slot A must restore 0 latency");
+
+    PermadiceAudioProcessor restored;
+    restored.setStateInformation(saved.getData(), (int)saved.getSize());
+    expect(restored.getLatencySamples() == randomize::kPitchLatencySamples + randomize::kFormantLatencySamples,
+           "Restored state must report latency immediately before prepareToPlay");
+    prepare(restored);
+    expect(restored.getLatencySamples() == randomize::kPitchLatencySamples + randomize::kFormantLatencySamples,
+           "Restored state must preserve latency across prepareToPlay");
+
+    // Off-message-thread automation (VST3 audio thread) updates latency asynchronously on the message thread.
+    std::thread([&] {
+        restored.state().getParameter("pitch")->setValueNotifyingHost(0.0f);
+        restored.state().getParameter("formant")->setValueNotifyingHost(0.0f);
+    }).join();
+    pump(45);
+    expect(restored.getLatencySamples() == 0,
+           "Off-message-thread parameter automation did not update reported latency");
+
+    // Raw setValue() without listener notification is also picked up on the next processBlock().
+    std::thread([&] {
+        restored.state().getParameter("pitch")->setValue(0.5f);
+        juce::AudioBuffer<float> b(2, 64);
+        b.clear();
+        juce::MidiBuffer m;
+        restored.processBlock(b, m);
+    }).join();
+    pump(45);
+    expect(restored.getLatencySamples() == randomize::kPitchLatencySamples,
+           "processBlock fallback did not update reported latency after raw setValue()");
 }
 
 void checkHostSync() {
@@ -531,6 +611,129 @@ void checkRepeatableRenders() {
                + " first differs at " + firstDiff(0, k));
 }
 
+void checkHostEdgeCases() {
+    // 1. 0-channel and 0-sample probe blocks must never crash.
+    {
+        PermadiceAudioProcessor p;
+        prepare(p);
+        setParam(p, "pitch", 0.5f);
+        setParam(p, "distortion", 0.6f);
+        juce::AudioBuffer<float> zeroCh(0, 64);
+        juce::AudioBuffer<float> zeroSmp(2, 0);
+        juce::MidiBuffer midi;
+        p.processBlock(zeroCh, midi);
+        p.processBlock(zeroSmp, midi);
+        // Null/empty state restore must not crash.
+        p.setStateInformation(nullptr, 0);
+    }
+
+    // 2. Mono-in/mono-out AND stereo-in/mono-out must downmix cleanly (never alias R = L or drop R).
+    {
+        PermadiceAudioProcessor p;
+        juce::AudioProcessor::BusesLayout monoLayout;
+        monoLayout.inputBuses.add(juce::AudioChannelSet::mono());
+        monoLayout.outputBuses.add(juce::AudioChannelSet::mono());
+        expect(p.isBusesLayoutSupported(monoLayout), "Mono-in/mono-out rejected");
+        p.setPlayConfigDetails(1, 1, 48000, 256);
+        p.prepareToPlay(48000, 256);
+        setParam(p, "panorama", 1.0f);
+        setParam(p, "distortion", 0.5f);
+        setParam(p, "ambience", 0.4f);
+        juce::AudioBuffer<float> mono(1, 256);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 8; ++b) {
+            for (int i = 0; i < 256; ++i) mono.setSample(0, i, 0.4f * std::sin(0.08f * (float)(b * 256 + i)));
+            p.processBlock(mono, midi);
+            for (int i = 0; i < 256; ++i)
+                expect(std::isfinite(mono.getSample(0, i)), "Non-finite sample on mono-out bus");
+        }
+
+        // Stereo-in / mono-out: feed audio ONLY into R (channel 1) and verify output 0 carries 0.5 * R.
+        PermadiceAudioProcessor s2m;
+        juce::AudioProcessor::BusesLayout s2mLayout;
+        s2mLayout.inputBuses.add(juce::AudioChannelSet::stereo());
+        s2mLayout.outputBuses.add(juce::AudioChannelSet::mono());
+        expect(s2m.isBusesLayoutSupported(s2mLayout), "Stereo-in/mono-out rejected");
+        s2m.setBusesLayout(s2mLayout);
+        s2m.prepareToPlay(48000, 256);
+        juce::AudioBuffer<float> buf(2, 256);
+        buf.clear();
+        for (int i = 0; i < 256; ++i) buf.setSample(1, i, 0.8f * std::sin(0.1f * (float)i));
+        s2m.processBlock(buf, midi);
+        float outPeak = 0.0f;
+        for (int i = 0; i < 256; ++i) outPeak = std::max(outPeak, std::abs(buf.getSample(0, i)));
+        expect(std::abs(outPeak - 0.4f) < 0.02f,
+               "Stereo-in/mono-out dropped R channel: peak=" + juce::String(outPeak, 4));
+    }
+
+    // 3. Unsorted / out-of-range MIDI timestamps must stay monotonic and finite.
+    {
+        PermadiceAudioProcessor p;
+        prepare(p);
+        setParam(p, "trigger", 2.0f / 5.0f); // MIDI
+        setParam(p, "pitch", 0.6f);
+        juce::AudioBuffer<float> buf(2, 128);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < 128; ++i) buf.setSample(ch, i, 0.3f * std::sin(0.05f * (float)i));
+        juce::MidiBuffer midi;
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)100), 90);
+        midi.addEvent(juce::MidiMessage::noteOn(1, 64, (juce::uint8)100), 20);
+        midi.addEvent(juce::MidiMessage::noteOn(1, 67, (juce::uint8)100), 200); // >= numSamples
+        p.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < 128; ++i)
+                expect(std::isfinite(buf.getSample(ch, i)), "Non-finite sample on unsorted MIDI");
+    }
+
+    // 4. Prime block-size invariance across bypass ramp & state schemaVersion check.
+    {
+        PermadiceAudioProcessor a, b;
+        for (auto* proc : {&a, &b}) {
+            prepare(*proc, 512);
+            setParam(*proc, "pitch", 0.5f);
+            setParam(*proc, "distortion", 0.5f);
+            setParam(*proc, "ambience", 0.5f);
+        }
+        juce::MemoryBlock state;
+        a.getStateInformation(state);
+        const auto xml = juce::MemoryInputStream(state, false).readString();
+        expect(xml.contains("schemaVersion=\"2\""), "State XML missing schemaVersion=2");
+        b.setStateInformation(state.getData(), (int)state.getSize());
+        prepare(b, 512);
+
+        FakePlayHead ha, hb;
+        a.setPlayHead(&ha);
+        b.setPlayHead(&hb);
+        // Exercise Sync mode across a mid-block bypass ramp split so PPQ advancement is verified too.
+        setParam(a, "trigger", 1.0f / 5.0f);
+        setParam(b, "trigger", 1.0f / 5.0f);
+        int64_t ca = 0, cb = 0;
+        const auto rA1 = run(a, ca, 4096, 512, hit, &ha);
+        const auto rB1 = run(b, cb, 4096, 37,  hit, &hb);
+        setParam(a, "bypass", 1.0f);
+        setParam(b, "bypass", 1.0f);
+        const auto rA2 = run(a, ca, 4096, 512, hit, &ha);
+        const auto rB2 = run(b, cb, 4096, 37,  hit, &hb);
+        float maxDiff = 0.0f;
+        for (size_t i = 0; i < rA1.size(); ++i) maxDiff = std::max(maxDiff, std::abs(rA1[i] - rB1[i]));
+        for (size_t i = 0; i < rA2.size(); ++i) maxDiff = std::max(maxDiff, std::abs(rA2[i] - rB2[i]));
+        expect(maxDiff < 1e-5f, "Bypass ramp broke prime block-size invariance: maxDiff=" + juce::String(maxDiff, 7));
+    }
+
+    // 5. High sample-rate (192 kHz) latency scaling & live SR switch.
+    {
+        PermadiceAudioProcessor p;
+        p.setPlayConfigDetails(2, 2, 192000, 512);
+        p.prepareToPlay(192000, 512);
+        setParam(p, "pitch", 0.5f);
+        setParam(p, "formant", 0.5f);
+        setParam(p, "distortion", 0.5f);
+        expect(p.getLatencySamples() == 1024 + 1024 + 3,
+               "192 kHz latency scaling mismatch: got " + juce::String(p.getLatencySamples()));
+        expect(p.getTailLengthSeconds() >= 3.9, "Tail length too short for max ambience RT60");
+    }
+}
+
 void checkGeometry(juce::Component& root, juce::Component& editor) {
     std::vector<juce::Component*> interactive;
     for (auto* child : root.getChildren()) {
@@ -595,6 +798,7 @@ int main(int argc, char** argv) {
         checkLatencyAlignment();
         checkHostSync();
         checkRepeatableRenders();
+        checkHostEdgeCases();
 
         const char* amounts[] = {"formant", "pitch", "time", "distortion", "panorama", "ambience", "volume"};
         for (const auto* id : amounts) {

@@ -1,0 +1,81 @@
+name: CI & DSP Verification Gauntlet
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dsp-core-sanitizers:
+    name: Zone 1 DSP Verification + Sanitizers (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Homebrew LLVM (RTSan) and NumPy
+        run: |
+          brew install llvm
+          python3 -m pip install --break-system-packages numpy
+
+      - name: Build (C++17) & Run Anti-Goodhart DSP Suite + Tail-Latency Gates
+        run: |
+          mkdir -p build-dsp
+          /opt/homebrew/opt/llvm/bin/clang++ -std=c++17 -O3 -Wall -Wextra -Werror \
+            -I randomize-core/include tests/dsp_runner.cpp randomize-core/src/core.cpp \
+            -o build-dsp/dsp_runner
+          python3 tests/verify_dsp.py build-dsp/dsp_runner
+          ./build-dsp/dsp_runner --mode bench --assert-ci
+
+      - name: Run RTSan (C++20, -fsanitize=realtime -Wfunction-effects -Werror)
+        run: |
+          /opt/homebrew/opt/llvm/bin/clang++ -std=c++20 -O2 -g -fsanitize=realtime \
+            -Wfunction-effects -Werror \
+            -I randomize-core/include tests/dsp_runner.cpp randomize-core/src/core.cpp \
+            -o build-dsp/dsp_runner_rtsan
+          ./build-dsp/dsp_runner_rtsan --mode rtsan
+
+      - name: Run ASan + UBSan (C++17)
+        run: |
+          /opt/homebrew/opt/llvm/bin/clang++ -std=c++17 -O2 -g -fsanitize=address,undefined \
+            -I randomize-core/include tests/dsp_runner.cpp randomize-core/src/core.cpp \
+            -o build-dsp/dsp_runner_asan
+          ./build-dsp/dsp_runner_asan --mode live_sr
+
+      - name: Run TSan (C++17)
+        run: |
+          /opt/homebrew/opt/llvm/bin/clang++ -std=c++17 -O2 -g -fsanitize=thread \
+            -I randomize-core/include tests/dsp_runner.cpp randomize-core/src/core.cpp \
+            -o build-dsp/dsp_runner_tsan
+          ./build-dsp/dsp_runner_tsan --mode tsan
+
+  plugin-build-and-validate:
+    name: VST3 + AU Build, Editor Tests, auval & pluginval
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure & Build Universal2 VST3 + AU + Tests
+        run: |
+          cmake -S targets/vst3 -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DPERMADICE_BUILD_UI_TESTS=ON \
+            -DPERMADICE_BUILD_DSP_TESTS=ON
+          cmake --build build --config Release --parallel
+
+      - name: Run Native Editor & Processor Tests
+        run: ./build/PermadiceEditorTests /tmp/editor-captures
+
+      - name: Run Apple Audio Unit Validator (auval)
+        run: |
+          killall -9 AudioComponentRegistrar || true
+          auval -v aumf Pmdc Akbt
+
+      - name: Run pluginval (Strictness 10, RT check)
+        run: |
+          curl -fsSL -o /tmp/pluginval.zip \
+            https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q /tmp/pluginval.zip -d /tmp/pluginval
+          /tmp/pluginval/pluginval.app/Contents/MacOS/pluginval \
+            --strictness-level 10 --rtcheck enabled --validate-in-process \
+            --validate ~/Library/Audio/Plug-Ins/VST3/Permadice.vst3

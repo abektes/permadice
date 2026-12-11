@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 // PluginProcessor.cpp — Permadice: 7 modules + sensitivity + length + 6 trigger modes
 // + pro controls (mix, smooth, pitch_quant, freeze_draw, per-module lock mask, meta-randomizer)
-// + 32 factory presets + frame-accurate scope telemetry.
+// + 32 factory presets + wait-free frame-accurate scope telemetry.
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <cmath>
 #include <random>
 
 namespace {
+
+static_assert(std::atomic<float>::is_always_lock_free, "std::atomic<float> must be lock-free");
+static_assert(std::atomic<int>::is_always_lock_free, "std::atomic<int> must be lock-free");
+static_assert(std::atomic<bool>::is_always_lock_free, "std::atomic<bool> must be lock-free");
 
 struct ParamDef {
     const char* id;
@@ -28,12 +33,12 @@ constexpr ParamDef kFloatDefs[10] = {
     {"smooth",      "Smooth",      0.0f},
 };
 
-void atomicMaxFloat(std::atomic<float>& target, float val) {
+void atomicMaxFloat(std::atomic<float>& target, float val) noexcept {
     float cur = target.load(std::memory_order_relaxed);
     while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
 }
 
-uint64_t mix64(uint64_t x) { // splitmix64 finalizer
+uint64_t mix64(uint64_t x) noexcept { // splitmix64 finalizer
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
@@ -76,7 +81,10 @@ juce::ValueTree drawToTree(const randomize::DrawState& draw) {
 std::optional<randomize::DrawState> drawFromTree(const juce::ValueTree& tree) {
     if (!tree.isValid()) return {};
     randomize::DrawState draw;
-    for (const auto& f : kDrawFields) draw.*f.member = (float)tree.getProperty(f.name, draw.*f.member);
+    for (const auto& f : kDrawFields) {
+        const float val = (float)tree.getProperty(f.name, draw.*f.member);
+        if (std::isfinite(val)) draw.*f.member = val;
+    }
     draw.hot = (bool)tree.getProperty("hot", false);
     return draw;
 }
@@ -188,60 +196,135 @@ PermadiceAudioProcessor::PermadiceAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      core_(44100.0f),
+      core_(48000.0f),
       apvts(*this, nullptr, "PARAMS", makeLayout()) {
     for (int i = 0; i < 10; ++i) {
         params_[i] = apvts.getParameter(kFloatDefs[i].id);
     }
-    params_[10]      = apvts.getParameter("length");
-    triggerParam_    = apvts.getParameter("trigger");
-    pitchQuantParam_ = apvts.getParameter("pitch_quant");
-    freezeParam_     = static_cast<juce::AudioParameterBool*>(apvts.getParameter("freeze_draw"));
-    bypassParam_     = static_cast<juce::AudioParameterBool*>(apvts.getParameter("bypass"));
+    params_[kSlotLength] = apvts.getParameter("length");
+    triggerParam_        = apvts.getParameter("trigger");
+    pitchQuantParam_     = apvts.getParameter("pitch_quant");
+    freezeParam_         = static_cast<juce::AudioParameterBool*>(apvts.getParameter("freeze_draw"));
+    bypassParam_         = static_cast<juce::AudioParameterBool*>(apvts.getParameter("bypass"));
 
     slotState_[0] = apvts.copyState();
     slotState_[1] = apvts.copyState();
-    seed_.store(freshSeed());
-    setLatencySamples(kMaxLatency);
+    seed_.store(freshSeed(), std::memory_order_relaxed);
+    apvts.addParameterListener("pitch", this);
+    apvts.addParameterListener("formant", this);
+    apvts.addParameterListener("distortion", this);
+    const int initialLatency = desiredLatencySamples();
+    reportedLatency_.store(initialLatency, std::memory_order_relaxed);
+    setLatencySamples(initialLatency);
+
+    ensureLatencyTimerRunning();
+}
+
+PermadiceAudioProcessor::~PermadiceAudioProcessor() {
+    stopTimer();
+    apvts.removeParameterListener("pitch", this);
+    apvts.removeParameterListener("formant", this);
+    apvts.removeParameterListener("distortion", this);
+}
+
+void PermadiceAudioProcessor::ensureLatencyTimerRunning() {
+    if (auto* mm = juce::MessageManager::getInstanceWithoutCreating(); mm != nullptr && mm->isThisTheMessageThread()) {
+        if (!isTimerRunning()) startTimer(15);
+    }
+}
+
+int PermadiceAudioProcessor::desiredLatencySamples() const noexcept {
+    randomize::Params p{};
+    p.pitch      = params_[kSlotPitch]->getValue();
+    p.formant    = params_[kSlotFormant]->getValue();
+    p.distortion = params_[kSlotDistortion]->getValue();
+    return randomize::activeLatencySamples(p, currentSampleRate_.load(std::memory_order_relaxed));
+}
+
+void PermadiceAudioProcessor::parameterChanged(const juce::String&, float) {
+    updateReportedLatency();
+}
+
+void PermadiceAudioProcessor::updateReportedLatency() {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    const bool headlessNonAudio = (mm == nullptr && !inAudioCallback_.load(std::memory_order_relaxed));
+    const bool onMessageThread  = (mm != nullptr && mm->isThisTheMessageThread()) || headlessNonAudio;
+    if (onMessageThread && latencyBatchDepth_ > 0) return;
+
+    const int latency = desiredLatencySamples();
+    if (latency == reportedLatency_.exchange(latency, std::memory_order_relaxed))
+        return;
+
+    if (onMessageThread) {
+        latencyDirty_.store(false, std::memory_order_relaxed);
+        setLatencySamples(latency);
+    } else {
+        // Strictly wait-free: message-thread timerCallback() applies setLatencySamples().
+        latencyDirty_.store(true, std::memory_order_release);
+    }
+}
+
+void PermadiceAudioProcessor::timerCallback() {
+    if (latencyDirty_.exchange(false, std::memory_order_acquire)) {
+        setLatencySamples(reportedLatency_.load(std::memory_order_relaxed));
+    }
+}
+
+void PermadiceAudioProcessor::resetLatencyPaths(int activeLatency, bool clearRings) noexcept {
+    if (clearRings) {
+        dryRing_.clear();
+        wetRing_.clear();
+    }
+    dryDelay_ = dryPrev_ = activeLatency;
+    dryXfade_ = 1.0f;
+    coreLatency_ = 0;
+    padNow_ = padPrev_ = activeLatency;
+    padNext_ = -1;
+    padXfade_ = 1.0f;
+    declickXfade_ = 1.0f;
+    lastWetL_ = lastWetR_ = 0.0f;
 }
 
 void PermadiceAudioProcessor::prepareToPlay(double sampleRate, int) {
-    // reinit starts without a draw (outside MIDI mode); keep the current or restored one.
-    // Applied before setParams, which would otherwise draw on a switch into MIDI mode.
+    const double safeSr = (std::isfinite(sampleRate) && sampleRate > 8000.0) ? sampleRate : 48000.0;
+    currentSampleRate_.store(safeSr, std::memory_order_relaxed);
+
     const auto keep = currentDraw();
-    {
-        const juce::SpinLock::ScopedLockType lock(pendingDrawLock_);
-        pendingDraw_.reset();
-    }
-    core_.reinit((float)sampleRate);
+    pendingDrawQueue_.clear();
+    core_.reinit((float)safeSr);
     if (keep) core_.setDrawState(*keep);
     syncParamsFromApvts();
-    wetGain_.reset(sampleRate, 0.015);
-    wetGain_.setCurrentAndTargetValue(coreParams_.bypass ? 0.0f : 1.0f);
-    mixGain_.reset(sampleRate, 0.02);
+    wetGain_.reset(safeSr, 0.015);
+    wetGain_.setCurrentAndTarget(coreParams_.bypass ? 0.0f : 1.0f);
+    mixGain_.reset(safeSr, 0.02);
     mixGain_.setCurrentAndTargetValue(coreParams_.mix);
-    coreParams_.mix = 1.0f; // the plugin mixes, against a dry signal delayed to match
+    coreParams_.mix = 1.0f; // the plugin mixes against a dry signal delayed to match
     core_.setParams(coreParams_);
 
-    dryRing_.clear();
-    wetRing_.clear();
+    padXfadeInc_     = 1.0f / std::max(1.0f, 0.0055f * (float)safeSr);
+    declickXfadeInc_ = 1.0f / std::max(1.0f, 0.0020f * (float)safeSr);
+    dryXfadeInc_     = 1.0f / std::max(1.0f, 0.0030f * (float)safeSr);
+
+    const int latency = desiredLatencySamples();
+    monoScratch_.clear();
     ringClock_ = 0;
-    coreLatency_ = 0;
-    padNow_ = padPrev_ = kMaxLatency;
-    padNext_ = -1;
-    padXfade_ = 1.0f;
+    resetLatencyPaths(latency, true);
     wasPlaying_ = false;
-    {
-        const juce::SpinLock::ScopedLockType lock(telemetryLock_);
-        telemetrySnapshot_ = core_.getTelemetry();
-    }
-    setLatencySamples(kMaxLatency);
+    telemetryTriple_.write(core_.getTelemetry());
+    if (keep) drawTriple_.write(*keep);
+    reportedLatency_.store(latency, std::memory_order_relaxed);
+    latencyDirty_.store(false, std::memory_order_relaxed);
+    setLatencySamples(latency);
+
+    ensureLatencyTimerRunning();
 }
 
 bool PermadiceAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
-    const auto& in = layouts.getMainInputChannelSet();
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
-        && (in == juce::AudioChannelSet::mono() || in == juce::AudioChannelSet::stereo());
+    const auto& in  = layouts.getMainInputChannelSet();
+    const auto& out = layouts.getMainOutputChannelSet();
+    const bool validIn  = (in == juce::AudioChannelSet::mono() || in == juce::AudioChannelSet::stereo());
+    const bool validOut = (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo());
+    return validIn && validOut;
 }
 
 const juce::String PermadiceAudioProcessor::getProgramName(int index) {
@@ -258,38 +341,40 @@ void PermadiceAudioProcessor::setCurrentProgram(int index) {
     currentPreset_.store(index, std::memory_order_relaxed);
     const auto& pr = kFactoryPresets[index];
 
-    // Values are in each parameter's own units (choice index, 0/1 bool, 0..1 float).
-    auto set = [&](const char* id, float value) {
-        if (auto* p = apvts.getParameter(id)) {
-            p->beginChangeGesture();
-            p->setValueNotifyingHost(p->convertTo0to1(value));
-            p->endChangeGesture();
-        }
-    };
-    set("pitch",       pr.pitch);
-    set("formant",     pr.formant);
-    set("panorama",    pr.panorama);
-    set("ambience",    pr.ambience);
-    set("time",        pr.timing);
-    set("distortion",  pr.distortion);
-    set("volume",      pr.volume);
-    set("sensitivity", pr.sensitivity);
-    set("trigger",     (float)pr.trigger);
-    set("length",      (float)pr.lengthIdx);
-    set("mix",         pr.mix);
-    set("smooth",      pr.smooth);
-    set("pitch_quant", (float)pr.pitchQuant);
-    set("freeze_draw", 0.0f);
+    {
+        ScopedLatencyBatch batch(*this);
+        auto set = [&](const char* id, float value) {
+            if (auto* p = apvts.getParameter(id)) {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost(p->convertTo0to1(value));
+                p->endChangeGesture();
+            }
+        };
+        set("pitch",       pr.pitch);
+        set("formant",     pr.formant);
+        set("panorama",    pr.panorama);
+        set("ambience",    pr.ambience);
+        set("time",        pr.timing);
+        set("distortion",  pr.distortion);
+        set("volume",      pr.volume);
+        set("sensitivity", pr.sensitivity);
+        set("trigger",     (float)pr.trigger);
+        set("length",      (float)pr.lengthIdx);
+        set("mix",         pr.mix);
+        set("smooth",      pr.smooth);
+        set("pitch_quant", (float)pr.pitchQuant);
+        set("freeze_draw", 0.0f);
+    }
 
     triggerManualRoll();
     const juce::ScopedLock lock(slotLock_);
-    saveCurrentToSlot(activeSlot_.load());
+    saveCurrentToSlot(activeSlot_.load(std::memory_order_relaxed));
 }
 
 void PermadiceAudioProcessor::saveCurrentToSlot(int slot) {
     if (slot == 0 || slot == 1) {
         slotState_[slot] = apvts.copyState();
-        slotState_[slot].setProperty("currentPreset", currentPreset_.load(), nullptr);
+        slotState_[slot].setProperty("currentPreset", currentPreset_.load(std::memory_order_relaxed), nullptr);
         if (const auto draw = currentDraw())
             slotState_[slot].appendChild(drawToTree(*draw), nullptr);
     }
@@ -298,24 +383,23 @@ void PermadiceAudioProcessor::saveCurrentToSlot(int slot) {
 void PermadiceAudioProcessor::loadFromSlot(int slot) {
     if ((slot == 0 || slot == 1) && slotState_[slot].isValid()) {
         currentPreset_.store(juce::jlimit(0, kNumPresets - 1,
-            (int)slotState_[slot].getProperty("currentPreset", currentPreset_.load())));
-        // replaceState notifies the host of each changed value; bracket it so
-        // automation in Touch/Latch records the A/B switch as one edit.
+            (int)slotState_[slot].getProperty("currentPreset", currentPreset_.load(std::memory_order_relaxed))),
+            std::memory_order_relaxed);
         auto tree = slotState_[slot].createCopy();
         const auto draw = tree.getChildWithName("DRAW");
         tree.removeChild(draw, nullptr);
         const auto& parameters = getParameters();
-        for (auto* p : parameters) p->beginChangeGesture();
-        replaceStateExactly(tree);
-        for (auto* p : parameters) p->endChangeGesture();
+        {
+            ScopedLatencyBatch batch(*this);
+            for (auto* p : parameters) p->beginChangeGesture();
+            replaceStateExactly(tree);
+            for (auto* p : parameters) p->endChangeGesture();
+        }
         if (const auto restored = drawFromTree(draw))
-            queueDraw(*restored); // A/B compares draws, not just amounts
+            queueDraw(*restored);
     }
 }
 
-// replaceState skips a parameter whose rounded value already matches the saved one,
-// so a fractional value a host set on an on/off parameter would survive a restore.
-// Push every saved value through so the restore is exact.
 void PermadiceAudioProcessor::replaceStateExactly(const juce::ValueTree& tree) {
     apvts.replaceState(tree);
     for (auto* parameter : getParameters()) {
@@ -331,15 +415,15 @@ void PermadiceAudioProcessor::replaceStateExactly(const juce::ValueTree& tree) {
 void PermadiceAudioProcessor::setActiveSlot(int slot) {
     if (slot != 0 && slot != 1) return;
     const juce::ScopedLock lock(slotLock_);
-    if (slot == activeSlot_.load()) return;
-    saveCurrentToSlot(activeSlot_.load());
-    activeSlot_.store(slot);
+    if (slot == activeSlot_.load(std::memory_order_relaxed)) return;
+    saveCurrentToSlot(activeSlot_.load(std::memory_order_relaxed));
+    activeSlot_.store(slot, std::memory_order_relaxed);
     loadFromSlot(slot);
 }
 
 void PermadiceAudioProcessor::copyActiveSlotToOther() {
     const juce::ScopedLock lock(slotLock_);
-    const int active = activeSlot_.load();
+    const int active = activeSlot_.load(std::memory_order_relaxed);
     saveCurrentToSlot(active);
     slotState_[1 - active] = slotState_[active].createCopy();
 }
@@ -367,12 +451,15 @@ void PermadiceAudioProcessor::randomizeUnlockedKnobs() {
     };
 
     const uint8_t mask = getModuleLockMask();
-    for (const auto& m : kMods) {
-        if ((mask & m.lockBit) == 0) {
-            if (auto* p = apvts.getParameter(m.id)) {
-                p->beginChangeGesture();
-                p->setValueNotifyingHost(dist(rng));
-                p->endChangeGesture();
+    {
+        ScopedLatencyBatch batch(*this);
+        for (const auto& m : kMods) {
+            if ((mask & m.lockBit) == 0) {
+                if (auto* p = apvts.getParameter(m.id)) {
+                    p->beginChangeGesture();
+                    p->setValueNotifyingHost(dist(rng));
+                    p->endChangeGesture();
+                }
             }
         }
     }
@@ -380,31 +467,25 @@ void PermadiceAudioProcessor::randomizeUnlockedKnobs() {
 }
 
 void PermadiceAudioProcessor::triggerManualRoll() {
-    // processBlock picks this up and calls core_.forceTrigger() on the audio thread.
-    // A manual roll also starts a new random sequence for future transport starts.
     seed_.store(freshSeed(), std::memory_order_relaxed);
     pendingManualRoll_.store(true, std::memory_order_relaxed);
     accumTrig_.store(true, std::memory_order_relaxed);
 }
 
 std::optional<randomize::DrawState> PermadiceAudioProcessor::currentDraw() const {
-    {
-        const juce::SpinLock::ScopedLockType lock(pendingDrawLock_);
-        if (pendingDraw_) return pendingDraw_;
-    }
-    const juce::SpinLock::ScopedLockType lock(telemetryLock_);
-    if (hasDrawSnapshot_) return drawSnapshot_;
-    return {};
+    if (const auto pending = pendingDrawQueue_.peekPending()) return pending;
+    const juce::ScopedLock lock(uiReadLock_);
+    return drawTriple_.read();
 }
 
 void PermadiceAudioProcessor::queueDraw(const randomize::DrawState& draw) {
-    const juce::SpinLock::ScopedLockType lock(pendingDrawLock_);
-    pendingDraw_ = draw;
+    pendingDrawQueue_.push(draw);
 }
 
 randomize::Telemetry PermadiceAudioProcessor::getTelemetry() const {
-    const juce::SpinLock::ScopedLockType lock(telemetryLock_);
-    return telemetrySnapshot_;
+    const juce::ScopedLock lock(uiReadLock_);
+    if (const auto snap = telemetryTriple_.read()) return *snap;
+    return {};
 }
 
 PermadiceAudioProcessor::ScopeFrame PermadiceAudioProcessor::consumePeakScopeFrame() {
@@ -417,17 +498,17 @@ PermadiceAudioProcessor::ScopeFrame PermadiceAudioProcessor::consumePeakScopeFra
 }
 
 void PermadiceAudioProcessor::syncParamsFromApvts() {
-    coreParams_.pitch          = params_[0]->getValue();
-    coreParams_.formant        = params_[1]->getValue();
-    coreParams_.panorama       = params_[2]->getValue();
-    coreParams_.ambience       = params_[3]->getValue();
-    coreParams_.timing         = params_[4]->getValue();
-    coreParams_.distortion     = params_[5]->getValue();
-    coreParams_.volume         = params_[6]->getValue();
-    coreParams_.sensitivity    = params_[7]->getValue();
-    coreParams_.mix            = params_[8]->getValue();
-    coreParams_.smooth         = params_[9]->getValue();
-    coreParams_.length         = params_[10]->getValue();
+    coreParams_.pitch          = params_[kSlotPitch]->getValue();
+    coreParams_.formant        = params_[kSlotFormant]->getValue();
+    coreParams_.panorama       = params_[kSlotPanorama]->getValue();
+    coreParams_.ambience       = params_[kSlotAmbience]->getValue();
+    coreParams_.timing         = params_[kSlotTime]->getValue();
+    coreParams_.distortion     = params_[kSlotDistortion]->getValue();
+    coreParams_.volume         = params_[kSlotVolume]->getValue();
+    coreParams_.sensitivity    = params_[kSlotSensitivity]->getValue();
+    coreParams_.mix            = params_[kSlotMix]->getValue();
+    coreParams_.smooth         = params_[kSlotSmooth]->getValue();
+    coreParams_.length         = params_[kSlotLength]->getValue();
     coreParams_.freezeDraw     = freezeParam_ ? freezeParam_->get() : false;
     coreParams_.bypass         = bypassParam_ ? bypassParam_->get() : false;
     coreParams_.moduleLockMask = moduleLockMask_.load(std::memory_order_relaxed);
@@ -449,21 +530,20 @@ void PermadiceAudioProcessor::syncParamsFromApvts() {
 
 void PermadiceAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     juce::ScopedNoDenormals noDenormals;
-    const int numSamples = buffer.getNumSamples();
-    if (numSamples <= 0) return;
+    const int numSamples  = buffer.getNumSamples();
+    const int numChannels = buffer.getNumChannels();
+    if (numSamples <= 0 || numChannels <= 0) return;
 
-    // Mono input on a stereo output: JUCE leaves the second channel uninitialised.
-    if (getTotalNumInputChannels() == 1 && buffer.getNumChannels() > 1) {
-        buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
-    }
+    struct AudioScope {
+        std::atomic<bool>& flag;
+        explicit AudioScope(std::atomic<bool>& f) noexcept : flag(f) { flag.store(true, std::memory_order_relaxed); }
+        ~AudioScope() noexcept { flag.store(false, std::memory_order_relaxed); }
+    } audioScope(inAudioCallback_);
 
-    // A restored draw goes in before setParams, which may draw on a switch into MIDI mode.
-    {
-        const juce::SpinLock::ScopedTryLockType lock(pendingDrawLock_);
-        if (lock.isLocked() && pendingDraw_) {
-            core_.setDrawState(*pendingDraw_);
-            pendingDraw_.reset();
-        }
+    // Wait-free drain of any restored draw (project load or A/B switch) before setParams.
+    randomize::DrawState restoredDraw;
+    if (pendingDrawQueue_.popLatest(restoredDraw)) {
+        core_.setDrawState(restoredDraw);
     }
 
     syncParamsFromApvts();
@@ -481,30 +561,41 @@ void PermadiceAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         }
     }
     coreParams_.transportPlaying = playing;
-    coreParams_.ppqKnown = ppq.has_value();
-    coreParams_.ppqPosition = ppq.value_or(0.0);
+    coreParams_.ppqKnown         = ppq.has_value();
+    coreParams_.ppqPosition      = ppq.value_or(0.0);
 
-    // Bypass ramps between wet and dry so it never clicks. The core only takes
-    // its own pass-through path once the ramp has fully reached dry.
-    wetGain_.setTargetValue(coreParams_.bypass ? 0.0f : 1.0f);
-    coreParams_.bypass = coreParams_.bypass && !wetGain_.isSmoothing();
+    const bool requestedBypass = coreParams_.bypass;
+    wetGain_.setTarget(requestedBypass ? 0.0f : 1.0f);
     mixGain_.setTargetValue(coreParams_.mix);
     coreParams_.mix = 1.0f;
+
+    const double sr = currentSampleRate_.load(std::memory_order_relaxed);
+    const int activeLatency = randomize::activeLatencySamples(coreParams_, sr);
+
+    // Strictly wait-free latency update notification (polled by message-thread timerCallback).
+    if (activeLatency != reportedLatency_.load(std::memory_order_relaxed)) {
+        reportedLatency_.store(activeLatency, std::memory_order_relaxed);
+        latencyDirty_.store(true, std::memory_order_release);
+    }
+
+    // Determine whether bypass finishes ramping mid-block for sample-accurate prime-block invariance.
+    const bool bypassCompletesMidBlock = requestedBypass && wetGain_.isSmoothing()
+                                      && wetGain_.getStepsRemaining() < numSamples;
+    const int bypassSplitSample = bypassCompletesMidBlock ? wetGain_.getStepsRemaining() : -1;
+
+    coreParams_.bypass = requestedBypass && !wetGain_.isSmoothing();
     core_.setParams(coreParams_);
+
+    const auto computeCoreLatency = [&](const randomize::Params& cp) noexcept {
+        return (cp.bypass || !randomize::anyModuleActive(cp)) ? 0 : activeLatency;
+    };
 
     // Transport start: same seed + same start position = same draws, so a bounce
     // renders what playback played.
     if (playing && !wasPlaying_) {
-        const auto position = (uint64_t)std::llround(ppq.value_or(0.0) * 960.0); // signed: count-ins differ
+        const auto position = (uint64_t)std::llround(ppq.value_or(0.0) * 960.0);
         core_.restart(mix64(seed_.load(std::memory_order_relaxed) ^ mix64(position)));
-        // Like the core, start from silence rather than the pre-start audio, with the pad
-        // switching in once the restarted path is warm.
-        dryRing_.clear();
-        wetRing_.clear();
-        coreLatency_ = 0;
-        padNow_ = padPrev_ = kMaxLatency;
-        padNext_ = -1;
-        padXfade_ = 1.0f;
+        resetLatencyPaths(activeLatency, true);
     }
     wasPlaying_ = playing;
 
@@ -512,51 +603,142 @@ void PermadiceAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         core_.forceTrigger();
     }
 
-    const auto& cp = coreParams_;
-    const bool anyActive = cp.pitch > 0.0f || cp.formant > 0.0f || cp.panorama > 0.0f || cp.ambience > 0.0f
-                        || cp.timing > 0.0f || cp.distortion > 0.0f || cp.volume > 0.0f;
-    schedulePad((cp.bypass || !anyActive) ? 0
-        : (cp.pitch > 0.0f ? randomize::kPitchLatencySamples : 0)
-            + (cp.formant > 0.0f ? randomize::kFormantLatencySamples : 0));
+    updateLatencyPaths(activeLatency, computeCoreLatency(coreParams_));
 
-    auto* L = buffer.getWritePointer(0);
-    auto* R = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : L;
+    float blockOutPkL = 0.0f;
+    float blockOutPkR = 0.0f;
+    const double beatsPerSample = std::max(1.0, (double)coreParams_.bpm) / (60.0 * sr);
+    const double blockStartPpq = coreParams_.ppqPosition;
 
-    // In MIDI trigger mode each note-on draws at its own sample position.
-    // Notes sharing a position (chords) count as one draw.
+    // Helper to execute stereo processing (splitting at bypass ramp completion if mid-block, zero allocations)
+    auto runStereo = [&](float* L, float* R, int offsetInBuffer, int n) {
+        const int localSplit = bypassSplitSample - offsetInBuffer;
+        if (bypassSplitSample > 0 && localSplit > 0 && localSplit < n) {
+            processStereoBlock(L, R, offsetInBuffer, localSplit, numSamples, midiMessages, blockOutPkL, blockOutPkR);
+            coreParams_.bypass = true;
+            if (coreParams_.ppqKnown)
+                coreParams_.ppqPosition = blockStartPpq + (double)(offsetInBuffer + localSplit) * beatsPerSample;
+            core_.setParams(coreParams_);
+            updateLatencyPaths(activeLatency, 0);
+            processStereoBlock(L + localSplit, R + localSplit, offsetInBuffer + localSplit,
+                               n - localSplit, numSamples, midiMessages, blockOutPkL, blockOutPkR);
+        } else {
+            if (bypassSplitSample > 0 && offsetInBuffer >= bypassSplitSample && !coreParams_.bypass) {
+                coreParams_.bypass = true;
+                if (coreParams_.ppqKnown)
+                    coreParams_.ppqPosition = blockStartPpq + (double)offsetInBuffer * beatsPerSample;
+                core_.setParams(coreParams_);
+                updateLatencyPaths(activeLatency, 0);
+            }
+            processStereoBlock(L, R, offsetInBuffer, n, numSamples, midiMessages, blockOutPkL, blockOutPkR);
+        }
+    };
+
+    const bool monoOut = (getTotalNumOutputChannels() == 1 || numChannels == 1);
+    if (numChannels == 1) {
+        // Mono-in / mono-out: process in pre-allocated stereo scratch and downmix 0.5 * (L + R).
+        float* mono = buffer.getWritePointer(0);
+        int done = 0;
+        while (done < numSamples) {
+            const int chunk = std::min(kMaxChunk, numSamples - done);
+            float* sL = monoScratch_.getWritePointer(0);
+            float* sR = monoScratch_.getWritePointer(1);
+            std::memcpy(sL, mono + done, (size_t)chunk * sizeof(float));
+            std::memcpy(sR, mono + done, (size_t)chunk * sizeof(float));
+            runStereo(sL, sR, done, chunk);
+            for (int i = 0; i < chunk; ++i) {
+                mono[done + i] = 0.5f * (sL[i] + sR[i]);
+            }
+            done += chunk;
+        }
+    } else {
+        // Mono input on a stereo output: JUCE leaves the second channel uninitialised.
+        if (getTotalNumInputChannels() == 1) {
+            buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
+        }
+        float* L = buffer.getWritePointer(0);
+        float* R = buffer.getWritePointer(1);
+        runStereo(L, R, 0, numSamples);
+        if (monoOut) {
+            // Stereo-in / mono-out: downmix both processed channels cleanly into output 0.
+            blockOutPkL = blockOutPkR = 0.0f;
+            for (int i = 0; i < numSamples; ++i) {
+                const float m = 0.5f * (L[i] + R[i]);
+                L[i] = m;
+                blockOutPkL = std::max(blockOutPkL, std::fabs(m));
+            }
+            blockOutPkR = blockOutPkL;
+        }
+    }
+
+    publishTelemetry(blockOutPkL, blockOutPkR);
+}
+
+void PermadiceAudioProcessor::processStereoBlock(float* L, float* R, int blockStart, int numSamples,
+                                                 int totalBlockSamples,
+                                                 const juce::MidiBuffer& midiMessages,
+                                                 float& blockOutPkL, float& blockOutPkR) {
+    // In MIDI trigger mode each note-on draws at its own sample position (monotonic, zero alloc).
+    // Notes sharing a position (chords) count as one draw; out-of-range timestamps clamp cleanly.
     int start = 0;
-    if (coreParams_.trigger == randomize::TriggerMode::Midi) {
+    if (coreParams_.trigger == randomize::TriggerMode::Midi && numSamples > 0 && totalBlockSamples > 0) {
         int lastNotePos = -1;
+        const int blockEnd = blockStart + numSamples;
         for (const auto meta : midiMessages) {
             if (!meta.getMessage().isNoteOn()) continue;
-            const int pos = juce::jlimit(0, numSamples - 1, meta.samplePosition);
+            const int clamped = juce::jlimit(0, totalBlockSamples - 1, meta.samplePosition);
+            if (clamped < blockStart || clamped >= blockEnd) continue;
+            const int relPos = clamped - blockStart;
+            const int pos = std::max(start, relPos);
             if (pos == lastNotePos) continue;
-            processSegment(L, R, start, pos - start);
+            processSegment(L, R, start, pos - start, blockOutPkL, blockOutPkR);
             core_.onMidiNote();
             start = lastNotePos = pos;
         }
     }
-    processSegment(L, R, start, numSamples - start);
+    processSegment(L, R, start, numSamples - start, blockOutPkL, blockOutPkR);
 }
 
-// The core's wet delay changes when pitch or formant turn on or off. Keep reading the
-// old tap until it runs out of old-latency output (padNow_ samples), then switch.
-// When the delay grows, both taps show the same input sample at that instant (and the
-// new path has filled), so the switch is instant: a crossfade would dip into the cleared
-// start of the new stream. When it shrinks, the repeated stretch is crossfaded.
-void PermadiceAudioProcessor::schedulePad(int coreLatency) {
+void PermadiceAudioProcessor::updateLatencyPaths(int activeLatency, int coreLatency) {
+    const int targetPad = activeLatency - coreLatency;
+
+    if (ringClock_ == 0 && activeLatency != dryDelay_) {
+        resetLatencyPaths(activeLatency, false);
+    }
+
+    if (activeLatency != dryDelay_) {
+        const int prevActive = dryDelay_;
+        dryPrev_ = prevActive;
+        dryDelay_ = activeLatency;
+        dryXfade_ = 0.0f;
+
+        if (activeLatency < prevActive && coreLatency < coreLatency_) {
+            declickL_ = lastWetL_;
+            declickR_ = lastWetR_;
+            declickXfade_ = 0.0f;
+        }
+
+        coreLatency_ = coreLatency;
+        padPrev_ = padNow_;
+        padNow_ = targetPad;
+        padNext_ = -1;
+        padXfade_ = (padNow_ != padPrev_ && targetPad > 0) ? 0.0f : 1.0f;
+        return;
+    }
+
     if (coreLatency == coreLatency_) return;
     coreLatency_ = coreLatency;
-    if (padNext_ >= 0) padNow_ = padNext_; // an unfinished switch completes now
-    padNext_ = kMaxLatency - coreLatency;
+    if (padNext_ >= 0) padNow_ = padNext_;
+    padNext_ = targetPad;
     padSwitchAt_ = ringClock_ + padNow_;
     padCrossfade_ = padNext_ > padNow_;
 }
 
-void PermadiceAudioProcessor::processSegment(float* L, float* R, int start, int numSamples) {
+void PermadiceAudioProcessor::processSegment(float* L, float* R, int start, int numSamples,
+                                             float& blockOutPkL, float& blockOutPkR) {
     if (numSamples > kMaxChunk) {
-        processSegment(L, R, start, kMaxChunk);
-        processSegment(L, R, start + kMaxChunk, numSamples - kMaxChunk);
+        processSegment(L, R, start, kMaxChunk, blockOutPkL, blockOutPkR);
+        processSegment(L, R, start + kMaxChunk, numSamples - kMaxChunk, blockOutPkL, blockOutPkR);
         return;
     }
     if (numSamples <= 0) return;
@@ -569,13 +751,12 @@ void PermadiceAudioProcessor::processSegment(float* L, float* R, int start, int 
     float* wetR = wetRing_.getWritePointer(1);
     for (int i = 0; i < numSamples; ++i) {
         const auto w = (size_t)((ringClock_ + i) & mask);
-        dryL[w] = l[i];
-        dryR[w] = r[i];
+        dryL[w] = std::isfinite(l[i]) ? l[i] : 0.0f;
+        dryR[w] = std::isfinite(r[i]) ? r[i] : 0.0f;
     }
 
     core_.process(l, r, (std::size_t)numSamples);
 
-    float outPeakL = 0.0f, outPeakR = 0.0f;
     for (int i = 0; i < numSamples; ++i) {
         const int64_t t = ringClock_ + i;
         wetL[(size_t)(t & mask)] = l[i];
@@ -586,36 +767,47 @@ void PermadiceAudioProcessor::processSegment(float* L, float* R, int start, int 
             padNext_ = -1;
             padXfade_ = padCrossfade_ ? 0.0f : 1.0f;
         }
-        auto tap = [t](const float* ring, int delay) { return ring[(size_t)((t - delay) & mask)]; };
+        auto tap = [t](const float* ring, int delay) noexcept { return ring[(size_t)((t - delay) & mask)]; };
         float wl = tap(wetL, padNow_);
         float wr = tap(wetR, padNow_);
         if (padXfade_ < 1.0f) {
-            const float k = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * padXfade_);
+            const float k = randomize::smoothstep01(padXfade_);
             const float ol = tap(wetL, padPrev_), orr = tap(wetR, padPrev_);
             wl = ol + k * (wl - ol);
             wr = orr + k * (wr - orr);
-            padXfade_ = std::min(1.0f, padXfade_ + 1.0f / 256.0f);
+            padXfade_ = std::min(1.0f, padXfade_ + padXfadeInc_);
         }
-        const float dl = tap(dryL, kMaxLatency);
-        const float dr = tap(dryR, kMaxLatency);
-        // Coming out of bypass, the effect only reaches this tap at the pad switch; hold
-        // the wet fade until then so dry fades into real wet rather than switching to it.
-        const bool holdWet = padNext_ >= 0 && wetGain_.getTargetValue() > 0.5f;
-        const float g = holdWet ? wetGain_.getCurrentValue() : wetGain_.getNextValue();
+        if (declickXfade_ < 1.0f) {
+            const float k = randomize::smoothstep01(declickXfade_);
+            wl = declickL_ + k * (wl - declickL_);
+            wr = declickR_ + k * (wr - declickR_);
+            declickXfade_ = std::min(1.0f, declickXfade_ + declickXfadeInc_);
+        }
+        lastWetL_ = wl;
+        lastWetR_ = wr;
+        float dl = tap(dryL, dryDelay_);
+        float dr = tap(dryR, dryDelay_);
+        if (dryXfade_ < 1.0f) {
+            const float k = randomize::smoothstep01(dryXfade_);
+            const float odl = tap(dryL, dryPrev_), odr = tap(dryR, dryPrev_);
+            dl = odl + k * (dl - odl);
+            dr = odr + k * (dr - odr);
+            dryXfade_ = std::min(1.0f, dryXfade_ + dryXfadeInc_);
+        }
+        const bool holdWet = padNext_ >= 0 && wetGain_.getTarget() > 0.5f;
+        const float g = holdWet ? wetGain_.getCurrent() : wetGain_.getNext();
         const float m = mixGain_.getNextValue() * g;
         l[i] = dl + m * (wl - dl);
         r[i] = dr + m * (wr - dr);
-        outPeakL = std::max(outPeakL, std::fabs(l[i]));
-        outPeakR = std::max(outPeakR, std::fabs(r[i]));
+        blockOutPkL = std::max(blockOutPkL, std::fabs(l[i]));
+        blockOutPkR = std::max(blockOutPkR, std::fabs(r[i]));
     }
     ringClock_ += numSamples;
-    publishTelemetry(outPeakL, outPeakR);
 }
 
 void PermadiceAudioProcessor::publishTelemetry(float outPeakL, float outPeakR) {
-    // Accumulate peak telemetry across audio blocks for the 30 Hz UI scope
     auto telem = core_.getTelemetry();
-    telem.outPeakL = outPeakL; // measured after the plugin's own dry/wet and bypass
+    telem.outPeakL = outPeakL;
     telem.outPeakR = outPeakR;
     if (telem.triggerCount != lastSeenTriggerCount_) {
         lastSeenTriggerCount_ = telem.triggerCount;
@@ -625,26 +817,21 @@ void PermadiceAudioProcessor::publishTelemetry(float outPeakL, float outPeakR) {
     atomicMaxFloat(accumOutPeak_, 0.5f * (outPeakL + outPeakR));
     atomicMaxFloat(accumDetPeak_, telem.detectorNorm);
 
-    const auto draw = core_.getDrawState();
-    const juce::SpinLock::ScopedTryLockType lock(telemetryLock_);
-    if (lock.isLocked()) {
-        telemetrySnapshot_ = telem;
-        drawSnapshot_ = draw;
-        hasDrawSnapshot_ = true;
-    }
+    telemetryTriple_.write(telem);
+    drawTriple_.write(core_.getDrawState());
 }
 
-// Saved layout: the active APVTS tree, carrying the lock mask, active slot, preset and
-// seed as properties, a DRAW child with the current draw, and an AB_SLOTS child holding
-// both A/B trees (each with its own DRAW).
+// Saved layout (schemaVersion 2): active APVTS tree with schemaVersion, lock mask,
+// active slot, preset, seed, DRAW child, and AB_SLOTS child holding both A/B trees.
 void PermadiceAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
     const juce::ScopedLock lock(slotLock_);
-    saveCurrentToSlot(activeSlot_.load());
+    saveCurrentToSlot(activeSlot_.load(std::memory_order_relaxed));
     auto stateCopy = apvts.copyState();
+    stateCopy.setProperty("schemaVersion", kStateSchemaVersion, nullptr);
     stateCopy.setProperty("moduleLockMask", (int)getModuleLockMask(), nullptr);
-    stateCopy.setProperty("activeSlot", activeSlot_.load(), nullptr);
-    stateCopy.setProperty("currentPreset", currentPreset_.load(), nullptr);
-    stateCopy.setProperty("seed", juce::String::toHexString((juce::int64)seed_.load()), nullptr);
+    stateCopy.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
+    stateCopy.setProperty("currentPreset", currentPreset_.load(std::memory_order_relaxed), nullptr);
+    stateCopy.setProperty("seed", juce::String::toHexString((juce::int64)seed_.load(std::memory_order_relaxed)), nullptr);
     if (const auto draw = currentDraw()) stateCopy.appendChild(drawToTree(*draw), nullptr);
     juce::ValueTree slots("AB_SLOTS");
     for (const auto& slot : slotState_) slots.appendChild(slot.createCopy(), nullptr);
@@ -654,38 +841,46 @@ void PermadiceAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
 }
 
 void PermadiceAudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    if (data == nullptr || sizeInBytes <= 0) return;
     juce::MemoryInputStream mi(data, (std::size_t)sizeInBytes, false);
     const juce::String xml = mi.readString();
     if (auto e = juce::parseXML(xml)) {
         if (e->hasTagName(apvts.state.getType())) {
             auto vt = juce::ValueTree::fromXml(*e);
+            const int schemaVersion = (int)vt.getProperty("schemaVersion", 1);
+            juce::ignoreUnused(schemaVersion); // v1 -> v2 is strictly additive and backward-compatible
             const auto slots = vt.getChildWithName("AB_SLOTS");
             vt.removeChild(slots, nullptr);
             const auto draw = vt.getChildWithName("DRAW");
             vt.removeChild(draw, nullptr);
-            // Sessions saved before draw/seed persistence keep the instance's own.
             if (const auto seed = (uint64_t)vt.getProperty("seed", "").toString().getHexValue64(); seed != 0)
-                seed_.store(seed);
+                seed_.store(seed, std::memory_order_relaxed);
             const int mask = (int)vt.getProperty("moduleLockMask", 0);
-            moduleLockMask_.store((uint8_t)mask, std::memory_order_relaxed);
+            moduleLockMask_.store((uint8_t)(mask & 0x7F), std::memory_order_relaxed);
 
             const juce::ScopedLock lock(slotLock_);
-            activeSlot_.store(juce::jlimit(0, 1, (int)vt.getProperty("activeSlot", 0)));
-            currentPreset_.store(juce::jlimit(0, kNumPresets - 1, (int)vt.getProperty("currentPreset", 0)));
-            replaceStateExactly(vt);
-            // Sessions saved before A/B persistence have no AB_SLOTS: both start as the restored state.
+            activeSlot_.store(juce::jlimit(0, 1, (int)vt.getProperty("activeSlot", 0)), std::memory_order_relaxed);
+            currentPreset_.store(juce::jlimit(0, kNumPresets - 1, (int)vt.getProperty("currentPreset", 0)), std::memory_order_relaxed);
+            {
+                ScopedLatencyBatch batch(*this);
+                replaceStateExactly(vt);
+            }
             for (int i = 0; i < 2; ++i) {
                 const auto saved = slots.getChild(i);
                 slotState_[i] = saved.hasType(apvts.state.getType()) ? saved.createCopy() : apvts.copyState();
             }
             if (const auto restored = drawFromTree(draw)) queueDraw(*restored);
-            saveCurrentToSlot(activeSlot_.load());
+            saveCurrentToSlot(activeSlot_.load(std::memory_order_relaxed));
+            ensureLatencyTimerRunning();
         }
     }
 }
 
 juce::AudioProcessorEditor* PermadiceAudioProcessor::createEditor() {
+    ensureLatencyTimerRunning();
     return new PermadiceAudioProcessorEditor(*this);
 }
 
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new PermadiceAudioProcessor(); }
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new PermadiceAudioProcessor();
+}
